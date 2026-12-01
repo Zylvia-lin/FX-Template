@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, Tray } from 'electron';
 import { createReadStream, createWriteStream, mkdirSync } from 'node:fs';
 import { lstat, readFile, rename, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -49,6 +49,11 @@ async function start() {
     if (sessionCookie) void writeJson(catalogFile,{url:address,cookie:sessionCookie}).catch(()=>undefined);
     else void rm(catalogFile,{force:true}).catch(()=>undefined);
   };
+  const readStoredSessionCookie = async () => {
+    const cookies = await session.defaultSession.cookies.get({url:address+'/api',name:'vfx_session'}).catch(()=>[]);
+    const value = cookies.find(item=>/^[a-f0-9]{64}$/.test(item.value))?.value;
+    return value ? `vfx_session=${value}` : undefined;
+  };
   const window = new BrowserWindow({
     title:'特效模板库',width:1340,height:860,minWidth:880,minHeight:640,backgroundColor:'#15181a',
     webPreferences:{preload:path.join(directory,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true},
@@ -95,7 +100,17 @@ async function start() {
   handle('request',async (route:string,method:string,body?:unknown)=>{
     if (!requestRoutes.test(route)||!['GET','POST','PUT','DELETE'].includes(method)) throw new Error('无效请求');
     const response = await access(route,method,body).catch(()=>{throw new Error('无法连接后端，请检查服务地址与运行状态');});
-    return {ok:response.ok,status:response.status,body:await response.json()};
+    const data = await response.json();
+    if (route==='/session') {
+      if (method==='DELETE' || (response.ok && !data?.user)) {
+        sessionCookie = undefined;
+        syncCatalog();
+      } else if (response.ok && data?.user) {
+        if (!sessionCookie) sessionCookie = await readStoredSessionCookie();
+        syncCatalog();
+      }
+    }
+    return {ok:response.ok,status:response.status,body:data};
   });
   handle('pick-directories',async()=>(await dialog.showOpenDialog(window,{properties:['openDirectory','multiSelections']})).filePaths);
   handle('pick-source',async()=>(await dialog.showOpenDialog(window,{properties:['openFile','multiSelections']})).filePaths);
