@@ -1,0 +1,19 @@
+{
+  "libraryRoot": "D:\\VFX\\Library",
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "database": {
+    "host": "127.0.0.1",
+    "port": 5432,
+    "name": "vfx_templates",
+    "user": "vfx_app",
+    "passwordFile": "database.dpapi"
+  },
+  "backup": {
+    "directory": "E:\\VFX\\Backups",
+    "time": "03:00",
+    "retention": 14
+  }
+}

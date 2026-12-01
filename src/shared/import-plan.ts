@@ -1,20 +1,28 @@
-import { randomUUID } from 'node:crypto';
-import { lstat, readdir, realpath } from 'node:fs/promises';
-import path from 'node:path';
-import type { ArchiveName, FileKind, ImportRow, Plan, Sequence, SourceFile } from '../contracts';
+import type { FileKind, ImportRow, Plan, Sequence, SourceFile } from './contracts';
+import { validUploadPath, type UploadSelection } from './upload';
 
-export const nativePath = (root: string, relative: string) => {
-  if (!relative || relative.split('/').some(part =>
-    !part || part === '.' || part === '..' || /[\\:\x00-\x1f<>?"|*]|[. ]$/.test(part) ||
-    /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) {
-    throw new Error('发现不兼容的项目相对路径');
-  }
-  return path.join(root, ...relative.split('/'));
+const paths = {
+  basename(file:string,suffix='') {
+    const name = file.slice(file.lastIndexOf('/')+1);
+    return suffix && name.endsWith(suffix) ? name.slice(0,-suffix.length) : name;
+  },
+  dirname(file:string) {
+    const index = file.lastIndexOf('/');
+    return index<0 ? '.' : file.slice(0,index);
+  },
+  extname(file:string) {
+    const name = this.basename(file);
+    const index = name.lastIndexOf('.');
+    return index>0 && name!=='..' ? name.slice(index) : '';
+  },
 };
+
+export type ScannedFile = Omit<SourceFile,'archivePath'|'customDirectory'>&{rulePath:string;prefix:string};
+export type ScanSource = {file:string;directory:boolean};
 
 export function classify(relative: string): Pick<SourceFile, 'kind' | 'keep' | 'reason'> {
   const lower = relative.toLowerCase();
-  const ext = path.extname(lower);
+  const ext = paths.extname(lower);
   const parts = lower.split('/');
   if (/\.(hip|hiplc|hipnc)$/.test(lower)) return {kind: 'houdini', keep: true, reason: 'Houdini 工程'};
   if (ext === '.nk') return {kind: 'nuke', keep: true, reason: 'Nuke 工程'};
@@ -38,7 +46,7 @@ export function classify(relative: string): Pick<SourceFile, 'kind' | 'keep' | '
   return {kind: 'other', keep: false, reason: '用途待确认'};
 }
 
-const ignored = new Set(['.git', '.svn', 'node_modules']);
+export const ignored = new Set(['.git', '.svn', 'node_modules']);
 const backup = new Set(['backup', 'backups', 'autosave', 'autosaves']);
 const isEntry = (kind: FileKind) => kind === 'houdini' || kind === 'nuke';
 
@@ -80,7 +88,7 @@ function archiveLocation(relative: string, kind: FileKind, inSequence: boolean) 
 }
 
 function framePattern(filename: string) {
-  const name = path.posix.basename(filename);
+  const name = paths.basename(filename);
   const match = /^(.*?)(\d+)(\.(?:(?:geo|bgeo|vdb)\.sc|[^./]+))$/iu.exec(name);
   if (!match) return undefined;
   const [, prefix, digits, suffix] = match;
@@ -118,12 +126,12 @@ function textureSequenceGroups<T extends {path:string;kind:FileKind}>(files:T[])
   const textures = new Map<string,number>();
   for (const file of files) {
     if (file.kind!=='texture') continue;
-    const directory = path.posix.dirname(file.path);
+    const directory = paths.dirname(file.path);
     textures.set(directory,(textures.get(directory)??0)+1);
   }
   return sequenceGroups(files,'texture').filter(({summary,files:members,frames})=>{
-    const directory = path.posix.dirname(summary.path);
-    if (members.length!==textures.get(directory) || summary.count<5 || /(?:^|[._-])udim(?:[._-]|$)/iu.test(path.posix.basename(summary.path))) return false;
+    const directory = paths.dirname(summary.path);
+    if (members.length!==textures.get(directory) || summary.count<5 || /(?:^|[._-])udim(?:[._-]|$)/iu.test(paths.basename(summary.path))) return false;
     // Four-digit texture numbers in the UDIM range are ambiguous without DCC metadata.
     if (summary.path.includes('%04d') && summary.first>=1001 && summary.last<=1999) return false;
     const numbers = [...frames].sort((a,b)=>a-b);
@@ -133,13 +141,6 @@ function textureSequenceGroups<T extends {path:string;kind:FileKind}>(files:T[])
       return consecutive>=5;
     });
   });
-}
-
-export function textureSequenceArchives<T extends {path:string;kind:FileKind}>(files:T[]) {
-  return new Map<ArchiveName,T[]>(textureSequenceGroups(files).flatMap(({summary,files:frames})=>{
-    const directory = path.posix.dirname(summary.path);
-    return directory==='.' ? [] : [[`${directory}.zip`,frames] as const];
-  }));
 }
 
 export function sequencesFor(files: Array<{path: string; kind: FileKind}>): Sequence[] {
@@ -156,11 +157,11 @@ function importRows(files: SourceFile[]) {
   for (const file of files) {
     const geo = file.kind==='cache' ? geoDirectory(file.path) : undefined;
     const numbered = (file.kind==='image'||file.kind==='cache') && framePattern(file.path);
-    const sequenceTexture = file.kind==='texture' && file.archiveZip;
-    const directory = file.customDirectory ?? geo ?? (numbered || sequenceTexture ? path.posix.dirname(file.path) : undefined);
+    const sequenceTexture = file.kind==='texture' && framePattern(file.path);
+    const directory = file.customDirectory ?? geo ?? (numbered || sequenceTexture ? paths.dirname(file.path) : undefined);
     if (directory) {
       const key = (file.customDirectory?'custom:':'directory:')+directory;
-      const label = directory==='.' && sequenceTexture ? path.basename(path.dirname(file.sourcePath))+'/' : directory+'/';
+      const label = directory==='.' && sequenceTexture ? paths.basename(paths.dirname(file.sourcePath.replaceAll('\\','/')))+'/' : directory+'/';
       const nested = geo && !file.customDirectory
         ? file.path.split('/').length - geo.split('/').length
         : 1;
@@ -181,81 +182,42 @@ function importRows(files: SourceFile[]) {
     sequences:sequencesFor(files.filter(file=>!file.customDirectory))};
 }
 
-export async function scanSources(inputs: string[], restrictedRoot: string, previousRoots: string[] = []): Promise<Plan> {
-  if (!inputs.length || inputs.length>100 || inputs.some(input=>!path.isAbsolute(input))) throw new Error('请选择要导入的目录或文件，最多 100 个来源');
-  const sources = await Promise.all(inputs.map(async input => {
-    const stat = await lstat(input);
-    if (!stat.isDirectory()&&!stat.isFile()) throw new Error('请直接选择原目录或原文件');
-    return {file: await realpath(input), directory: stat.isDirectory()};
-  }));
-  const within = (p: string) => !p || (!path.isAbsolute(p) && p !== '..' && !p.startsWith(`..${path.sep}`));
-  const parents = new Set(sources.map(source=>source.directory?source.file:path.dirname(source.file)));
-  const singleRoot = parents.size===1 ? [...parents][0] : undefined;
-  const recursive = [...new Set([...previousRoots,...(singleRoot ? [singleRoot] : sources.filter(source=>source.directory).map(source=>source.file))])];
-  const roots = recursive.filter(directory=>!recursive.some(other=>directory!==other&&within(path.relative(other,directory))));
-  if (sources.some(source=>within(path.relative(restrictedRoot,source.file))) ||
-      roots.some(root=>root===path.parse(root).root||within(path.relative(root,restrictedRoot)))) {
-    throw new Error('请选择独立的项目目录，扫描范围不能包含归档库');
-  }
+export function scanRecord(root:string,relative:string,sourcePath:string,prefix:string,bytes:number,modified:number):ScannedFile {
+  const location = paths.basename(root.replaceAll('\\','/'));
+  const categoryRoot = destinations.has(location.toLowerCase())||backup.has(location.toLowerCase())||location.toLowerCase()==='add_file';
+  const rootParts = root.replaceAll('\\','/').split('/');
+  const textureRoot = rootParts.findLastIndex(part=>destinations.get(part.toLowerCase())==='tex');
+  const rulePath = (categoryRoot ? location+'/' : textureRoot>=0 ? rootParts.slice(textureRoot).join('/')+'/' : prefix)+relative;
+  return {path:prefix+relative,sourcePath,prefix,rulePath,bytes,modified,...classify(rulePath)};
+}
 
-  const scanned: Array<Omit<SourceFile,'archivePath'|'customDirectory'>&{rulePath:string;prefix:string}> = [];
-  const seen = new Set<string>();
-  const usedLabels = new Set<string>();
-  const labels = new Map<string,string>();
-  function rootLabel(root:string) {
-    const existing = labels.get(root);
-    if (existing) return existing;
-    const base = path.basename(root)||'根目录';
-    let label = base;
-    for (let suffix=2;usedLabels.has(label.toLowerCase());suffix++) label = `${base}-${suffix}`;
-    labels.set(root,label);
-    usedLabels.add(label.toLowerCase());
-    return label;
-  }
-  async function scanFile(root:string,relative:string) {
-    const sourcePath = nativePath(root,relative);
-    if (seen.has(sourcePath)) return;
-    const stat = await lstat(sourcePath);
-    if (!stat.isFile()) return;
-    seen.add(sourcePath);
-    const prefix = singleRoot?'':rootLabel(root)+'/';
-    const location = path.basename(root);
-    const categoryRoot = destinations.has(location.toLowerCase())||backup.has(location.toLowerCase())||location.toLowerCase()==='add_file';
-    const rootParts = root.split(path.sep);
-    const textureRoot = rootParts.findLastIndex(part=>destinations.get(part.toLowerCase())==='tex');
-    const rulePath = (categoryRoot ? location+'/' : textureRoot>=0 ? rootParts.slice(textureRoot).join('/')+'/' : prefix)+relative;
-    scanned.push({path:prefix+relative,sourcePath,prefix,rulePath,bytes:stat.size,modified:stat.mtimeMs,...classify(rulePath)});
-  }
-  async function visit(root:string,directory:string,prefix:string):Promise<void> {
-    for (const entry of await readdir(directory, {withFileTypes: true})) {
-      if (entry.isSymbolicLink()) continue;
-      const relative = prefix + entry.name;
-      if (entry.isDirectory()) {
-        if (!ignored.has(entry.name.toLowerCase())) await visit(root,nativePath(root,relative),relative+'/');
-      } else if (entry.isFile()) await scanFile(root,relative);
-    }
-  }
-  for (const root of roots) await visit(root,root,'');
-  for (const source of sources) {
-    if (!source.directory&&!seen.has(source.file)) await scanFile(path.dirname(source.file),path.basename(source.file));
-  }
+export function finishScan(id:string,scanned:ScannedFile[],sources:ScanSource[],roots:string[],singleRoot?:string):Plan {
   const selectedFiles = new Set(sources.filter(source=>!source.directory).map(source=>source.file));
-  const frames = new Set(sequenceGroups(scanned).flatMap(group=>group.files.map(file=>file.path)));
-  const textureFrames = new Set(textureSequenceGroups(scanned).flatMap(group=>group.files.map(file=>file.path)));
+  const frames = new Map(sequenceGroups(scanned).flatMap(({files,frames,summary:{first,last}})=>{
+    const midpoint = (first+last)/2;
+    let middle = first;
+    for (const frame of frames) {
+      if (frame===first || frame===last) continue;
+      const distance = Math.abs(frame-midpoint);
+      if (middle===first || distance<Math.abs(middle-midpoint) ||
+        distance===Math.abs(middle-midpoint) && frame<middle) middle = frame;
+    }
+    return files.map(file=>{
+      const frame = framePattern(file.path)!.frame;
+      return [file.path,frame===first || frame===middle || frame===last ? 'sample' : 'other'] as const;
+    });
+  }));
   const files: SourceFile[] = scanned.map(({rulePath,prefix,...file})=>{
-    const renderFrame = frames.has(file.path);
-    const {archivePath,customDirectory} = archiveLocation(rulePath,file.kind,renderFrame);
-    const archiveZip:ArchiveName|undefined = /\.abc$/iu.test(file.path) ? 'abc.zip'
-      : renderFrame && !customDirectory ? 'render.zip'
-      : textureFrames.has(file.path) && !customDirectory ? `${path.posix.dirname(archivePath)}.zip` : undefined;
+    const renderFrame = frames.get(file.path);
+    const {archivePath,customDirectory} = archiveLocation(rulePath,file.kind,Boolean(renderFrame));
     const explicitlyChosen = selectedFiles.has(file.sourcePath)&&(file.keep||file.reason==='用途待确认');
-    if (!customDirectory) return {...file,archivePath,archiveZip,keep:file.keep||explicitlyChosen};
+    if (!customDirectory) return {...file,archivePath,renderFrame,keep:file.keep||explicitlyChosen};
     const displayDirectory = prefix+customDirectory.split('/').slice(prefix?1:0).join('/');
-    return {...file,archivePath,archiveZip,customDirectory:displayDirectory.replace(/\/$/,''),keep:explicitlyChosen,reason:'自定义目录，可勾选原样归档'};
+    return {...file,archivePath,renderFrame,customDirectory:displayDirectory.replace(/\/$/,''),keep:explicitlyChosen,reason:'自定义目录，可勾选原样归档'};
   });
   files.sort((a, b) => a.path.localeCompare(b.path, 'zh-CN', {numeric: true}));
   const movies = files.filter(file => file.kind === 'movie' && (file.keep || selectedFiles.has(file.sourcePath)));
-  const stem = (file: string) => path.basename(file, path.extname(file)).replace(/(?:[_-](?:ck|v\d+))+$/i, '').toLowerCase();
+  const stem = (file: string) => paths.basename(file, paths.extname(file)).replace(/(?:[_-](?:ck|v\d+))+$/i, '').toLowerCase();
   const entries = files.filter(file=>isEntry(file.kind)&&(file.keep||selectedFiles.has(file.sourcePath)));
   const draggedMovie = movies.find(file=>selectedFiles.has(file.sourcePath));
   const movieNames = new Set(movies.map(file=>stem(file.path)));
@@ -272,7 +234,31 @@ export async function scanSources(inputs: string[], restrictedRoot: string, prev
   }
   const selectedSources = [...new Set(sources.map(source=>source.file))];
   const root = singleRoot??`${selectedSources.length} 个导入来源`;
-  return {id:randomUUID(),root,sources:selectedSources,scanRoots:roots,
-    title:entry?path.basename(entry.path,path.extname(entry.path)):path.basename(singleRoot??selectedSources[0]),
+  return {id,root,sources:selectedSources,scanRoots:roots,
+    title:entry?paths.basename(entry.path,paths.extname(entry.path)):paths.basename((singleRoot||selectedSources[0]).replaceAll('\\','/')),
     preview:preview?.path,files,...importRows(files)};
+}
+
+export function planLocalFiles<T>(id:string,selection:UploadSelection<T>):Plan {
+  if (!selection.files.length || !selection.sources.length) throw new Error('所选素材没有可录入的文件');
+  if (selection.sources.length>100 || selection.files.length>200000) throw new Error('所选目录或文件数量超过单次录入上限');
+  const folders = new Set(selection.files.filter(file=>file.path.includes('/')).map(file=>file.path.split('/')[0]));
+  const sources = selection.sources.map(file=>({file,directory:folders.has(file)}));
+  const parents = new Set(sources.map(source=>source.directory?source.file:'.'));
+  const singleRoot = parents.size===1 ? [...parents][0] : undefined;
+  const seen = new Set<string>();
+  const scanned = selection.files.map(file=>{
+    const key = file.path.toLowerCase();
+    if (!validUploadPath(file.path)) throw new Error('文件路径无法在服务端保存：'+file.path);
+    if (seen.has(key)) throw new Error('所选素材包含同名文件：'+file.path);
+    seen.add(key);
+    const slash = file.path.indexOf('/');
+    const root = slash<0 ? '.' : file.path.slice(0,slash);
+    const relative = slash<0 ? file.path : file.path.slice(slash+1);
+    const prefix = singleRoot!==undefined || root==='.' ? '' : root+'/';
+    return scanRecord(root,relative,file.path,prefix,file.size,file.modified??0);
+  });
+  const plan = finishScan(id,scanned,sources,[...folders],singleRoot==='.' ? '' : singleRoot);
+  if (!plan.root) plan.root = sources.length===1 ? sources[0].file : sources.length+' 个导入来源';
+  return plan;
 }

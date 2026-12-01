@@ -1,17 +1,13 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { archiveNames, archiveSizes } from '../contracts';
-import type { ArchiveName, ArchiveProgress, CatalogFilters, CompressionProgress, DesktopApi, PackCandidate, PackExistingResult, PackProgress, Plan, PublishInput, Settings, SourceFile, Template, TemplateDetail } from '../contracts';
-import { webApi } from './web-api';
+import { managedImportFile } from '../../shared/contracts';
+import type { ArchiveProgress, CatalogFilters, ImportSelection, Plan, PublishInput, Template, TemplateDetail, UserAccount } from '../../shared/contracts';
+import { api, desktop, web, sessionExpired, type TransferProgress } from './web-api';
+import { AccountMenu, DesktopUpdateButton, DownloadClient, FirstPassword, SignIn, UsersView } from './workspace';
 import './style.css';
 
-declare global { interface Window {vfx: DesktopApi;} }
-declare const __APP_RELEASE__: {version:string;author:string;copyright:string};
-const api = window.vfx;
-const web = !api;
-const catalogApi = api ?? webApi;
+declare global { interface Window {vfx?: import('../../shared/contracts').DesktopBridge;} }
 const previewUrl = (id:string) => web ? `/api/templates/${id}/preview` : `vfx-media://preview/${id}`;
-const defaults: Settings = {root:'',host:'127.0.0.1',port:5432,database:'vfx_templates_dev',user:'postgres',password:'',backupDirectory:'',backupTime:'03:00',backupRetention:14};
 const bytes = (n:number) => n >= 1073741824 ? `${(n/1073741824).toFixed(2)} GB` : n >= 1048576 ? `${(n/1048576).toFixed(1)} MB` : `${(n/1024).toFixed(1)} KB`;
 const maxCardZoom = 8;
 const publicationTime = new Intl.DateTimeFormat('zh-CN',{dateStyle:'medium',timeStyle:'medium'});
@@ -65,11 +61,28 @@ function useBanner() {
   return [message?.text??'',show] as const;
 }
 
-type PublishJob = {id:string;title:string;error?:string};
+type PublishJob = {id:string;title:string;input?:PublishInput;error?:string};
 
 function App() {
-  const [status,setStatus] = useState<Omit<Awaited<ReturnType<DesktopApi['status']>>,'logPath'>>();
-  const [panel,setPanel] = useState<'library'|'settings'|'trash'|'toolbox'>('library');
+  const [user,setUser] = useState<UserAccount|null>();
+  const [error,setError] = useState('');
+  useEffect(()=>{
+    const expired = ()=>{setUser(null);setError('登录已失效，请重新登录');};
+    window.addEventListener(sessionExpired,expired);
+    void api.session().then(result=>setUser(result.user)).catch(reason=>{setError(errorText(reason));setUser(null);});
+    return ()=>window.removeEventListener(sessionExpired,expired);
+  },[]);
+  if (user===undefined) return <div className="empty" role="status">正在连接模板库…</div>;
+  if (!user) return <SignIn error={error} onLogin={value=>{setError('');setUser(value);}}/>;
+  if (user.mustChangePassword) return <FirstPassword complete={()=>{setError('密码已修改，请使用新密码登录');setUser(null);}}/>;
+  return <Workspace user={user} logout={()=>{setError('');setUser(null);}}/>;
+}
+
+function Workspace({user,logout}:{user:UserAccount;logout:()=>void}) {
+  const [transferProgress,setTransferProgress]=useState<Record<string,TransferProgress>>({});
+  const admin = user.role==='admin';
+  const [status,setStatus] = useState<Awaited<ReturnType<typeof api.status>>>();
+  const [panel,setPanel] = useState<'library'|'users'|'trash'|'toolbox'>('library');
   const [items,setItems] = useState<Template[]>([]);
   const [page,setPage] = useState(0);
   const [hasNext,setHasNext] = useState(false);
@@ -90,32 +103,43 @@ function App() {
   const [dragging,setDragging] = useState(false);
   const [publishJobs,setPublishJobs] = useState<PublishJob[]>([]);
   const [archiveProgress,setArchiveProgress] = useState<ArchiveProgress>();
-  const [packProgress,setPackProgress] = useState<PackProgress>();
   const changeCardZoom = useCallback((step:number)=>{
     setCardZoom(previous=>Math.min(maxCardZoom,Math.max(0,previous+step)));
   },[]);
 
   useEffect(() => {
-    const filters = catalogApi.loadCatalogFilters().catch(err=>{
+    const filters = api.loadCatalogFilters().catch(err=>{
       setError(errorText(err));
       return {mode:'any',tags:[]} satisfies CatalogFilters;
     });
-    Promise.all([catalogApi.status(),filters]).then(([current,saved])=>{
+    Promise.all([api.status(),filters]).then(([current,saved])=>{
       filterSnapshot.current = JSON.stringify(saved);
       setMode(saved.mode);setActiveTags(saved.tags);setStatus(current);
     }).catch(err=>setError(errorText(err)));
-    return api?.onProgress(event=>{
-      if ('type' in event) setPackProgress(event);
-      else setArchiveProgress(event);
-    });
   },[]);
+  useEffect(()=>{
+    const pending = publishJobs.filter(job=>!job.error);
+    if (!pending.length) return;
+    let active = true;
+    let timer:ReturnType<typeof setTimeout>;
+    const poll = async()=>{
+      for (const {id} of pending) {
+        const result = await api.progress(id).catch(()=>undefined);
+        if (!active) return;
+        if (result?.progress && !('type' in result.progress)) setArchiveProgress(result.progress);
+      }
+      timer = setTimeout(()=>void poll(),600);
+    };
+    void poll();
+    return ()=>{active=false;clearTimeout(timer);};
+  },[publishJobs]);
   useEffect(()=>{
     if (!status?.configured) return;
     const filters = {mode,tags:activeTags};
     const snapshot = JSON.stringify(filters);
     if (filterSnapshot.current===snapshot) return;
     filterSnapshot.current = snapshot;
-    void catalogApi.saveCatalogFilters(filters).catch(err=>{
+    void api.saveCatalogFilters(filters).catch(err=>{
       if (filterSnapshot.current===snapshot) {
         filterSnapshot.current = undefined;
         setError(errorText(err));
@@ -127,7 +151,7 @@ function App() {
     if (!status?.configured) return;
     let obsolete = false;
     setPageLoading(true);
-    const timeout = setTimeout(()=>void catalogApi.list({search:trashOpen?'':search,tags:trashOpen?[]:activeTags,mode,
+    const timeout = setTimeout(()=>void api.list({search:trashOpen?'':search,tags:trashOpen?[]:activeTags,mode,
       trashed:trashOpen,page}).then(result=>{
       if (obsolete) return;
       if (!result.items.length && page>0) {setPage(page-1);return;}
@@ -152,7 +176,7 @@ function App() {
     setBusy(label);setError('');setNotice('');
     try {return await callback();}
     catch (err) {setError(errorText(err));}
-    finally {setBusy('');setPackProgress(undefined);}
+    finally {setBusy('');}
   }
   function saveMetadata(label:string, update:()=>Promise<void>) {
     const save = pendingMetadata.current.then(async()=>{
@@ -169,50 +193,47 @@ function App() {
   }
   const open = (id:string) => action('正在打开模板',async()=>{
     await pendingMetadata.current;
-    setSelected(await catalogApi.detail(id));
+    setSelected(await api.detail(id));
   });
-  const importPaths = (getPaths:()=>Promise<string[]>,append=false) => action('正在扫描项目',async()=>{
-    const paths = await getPaths();
-    if (!paths.length) return;
-    const scanned = await api.scan(paths,append?plan?.id:undefined);
+  const importSelection = (upload:(previous?:string)=>Promise<Plan|undefined>,append=false) => action('正在解析素材',async()=>{
+    const scanned = await upload(append?plan?.id:undefined);
+    if (!scanned) return;
     if (trashOpen) {setItems([]);setPage(0);}
     setSelected(undefined);
     setPanel('library');setPlan(scanned);
   });
-  const enqueuePublish = (input:PublishInput) => {
-    const {id,title} = input;
-    setPublishJobs(jobs=>[...jobs,{id,title}]);
+  const closePlan = () => {
+    if (plan&&desktop) void desktop.discardDraft(plan.id);
     setPlan(undefined);
-    void api.publish(input).then(template=>{
+  };
+  const runPublish = (id:string,title:string,publish:(progress:(value:TransferProgress)=>void)=>Promise<Template>,input:PublishInput) => {
+    setPublishJobs(jobs=>[...jobs.filter(job=>job.id!==id),{id,title,input}]);
+    void publish(value=>setTransferProgress(current=>({...current,[id]:value}))).then(template=>{
       setPublishJobs(jobs=>jobs.filter(job=>job.id!==id));
       setRevision(value=>value+1);
       setNotice('「'+template.title+'」已入库');
     }).catch(err=>{
-      const error = errorText(err);
-      setPublishJobs(jobs=>jobs.map(job=>job.id===id ? {...job,error} : job));
-    });
+      setPublishJobs(jobs=>jobs.map(job=>job.id===id ? {...job,error:errorText(err)} : job));
+    }).finally(()=>setTransferProgress(current=>{
+      const next={...current};delete next[id];return next;
+    }));
   };
-  const folders = () => importPaths(()=>api.pickDirectories());
-  const save = (settings:Settings) => action('正在检查目录和数据库',async()=>{
-    await api.configure(settings);
-    setStatus(await api.status());setPanel('library');setNotice('配置已保存');
-  });
-  const migrateStorage = (root:string) => action('正在复制并校验素材库，请保持应用运行',async()=>{
-    await api.migrateStorage(root);
-    setStatus(await api.status());
-    setSelected(undefined);
-    setNotice('素材库已切换到新目录');
-  });
+  const enqueuePublish = (input:PublishInput) => {
+    setPlan(undefined);
+    runPublish(input.id,input.title,progress=>desktop!.publishDraft(input),input);
+  };
+  const pick = (directory:boolean,append=false) => {
+    const client = desktop;
+    if (client) {
+      void importSelection(async previous=>{
+        const paths = await (directory?client.pickDirectories():client.pickSource());
+        if (paths.length) return client.inspect(paths,previous);
+      },append);
+    }
+  };
   const backup = () => action('正在备份数据库',async()=>{
     const result = await api.backup();
     setNotice(`数据库备份完成 · ${bytes(result.bytes)} · ${result.file}`);
-  });
-  const restoreDatabase = () => action('正在选择备份或增量恢复，请保持应用运行',async()=>{
-    const result = await api.restoreDatabase();
-    if (!result) return;
-    setRevision(value=>value+1);
-    setNotice(`数据库恢复完成 · 新增 ${result.imported} · 已有 ID ${result.skipped} · 素材未就绪 ${result.unavailable}` +
-      (result.unavailable ? '。将对应素材拷贝到当前库后，可再次恢复。' : ''));
   });
   const restore = (id:string) => action('正在恢复模板',async()=>{
     await api.restore(id);
@@ -228,69 +249,71 @@ function App() {
     <span>第 {page+1} 页</span>
     <button disabled={Boolean(busy)||pageLoading||!hasNext} onClick={()=>openPage(page+1)}>下一页</button>
   </div>;
-  const settingsOpen = !web && Boolean(status && (!status.configured || panel==='settings'));
-  const toolboxOpen = panel==='toolbox' && Boolean(status?.configured);
-  const libraryOpen = !settingsOpen&&!trashOpen&&!toolboxOpen;
+  const usersOpen = admin && panel==='users';
+  const toolboxOpen = admin && panel==='toolbox' && Boolean(status?.configured);
+  const libraryOpen = !usersOpen&&!trashOpen&&!toolboxOpen;
   return <div className="shell" onDragOver={event=>{
-    if (!web && status?.configured && !busy && event.dataTransfer.types.includes('Files')) {
+    if (desktop && admin && status?.configured && !busy && event.dataTransfer.types.includes('Files')) {
       event.preventDefault();setDragging(true);
     }
   }} onDrop={event=>{
     event.preventDefault();setDragging(false);
-    if(!web&&status?.configured&&!busy) {
-      const paths = api.pathsForDrop(Array.from(event.dataTransfer.files));
-      void importPaths(async()=>paths,Boolean(plan));
+    if (!desktop || !admin || !status?.configured || busy) return;
+    const client = desktop;
+    if (client) {
+      const paths = client.pathsForDrop(Array.from(event.dataTransfer.files));
+      if (paths.length) void importSelection(previous=>client.inspect(paths,previous),Boolean(plan));
     }
   }}>
     <aside className="rail">
       <div className="brand"><span className="brand-mark">✦</span><strong>特效模板库</strong></div>
-      <div className="rail-label">工作区</div>
-      <button className={libraryOpen?'nav current':'nav'} onClick={()=>{if(trashOpen)openPage(0);setPanel('library');setPlan(undefined);}} disabled={Boolean(busy)||!status?.configured}>▦ <span>全部模板</span></button>
-      {!web&&<><button className={trashOpen?'nav current':'nav'} onClick={()=>{
+      <div className="rail-label">素材库</div>
+      <button className={libraryOpen?'nav current':'nav'} onClick={()=>{if(trashOpen)openPage(0);setPanel('library');closePlan();}} disabled={Boolean(busy)||!status?.configured}>▦ <span>全部模板</span></button>
+      {admin&&<><button className={trashOpen?'nav current':'nav'} onClick={()=>{
         if(!trashOpen)openPage(0);
-        setPanel('trash');setPlan(undefined);setSelected(undefined);
+        setPanel('trash');closePlan();setSelected(undefined);
       }} disabled={Boolean(busy)||!status?.configured}>⌫ <span>回收站</span></button>
-      <button className={settingsOpen?'nav current':'nav'} onClick={()=>{if(trashOpen)openPage(0);setPanel('settings');setPlan(undefined);}} disabled={Boolean(busy)||!status}>⚙ <span>库设置</span></button>
-      <button className={toolboxOpen?'nav current':'nav'} onClick={()=>{if(trashOpen)openPage(0);setPanel('toolbox');setPlan(undefined);}}
+      <button className={usersOpen?'nav current':'nav'} onClick={()=>{if(trashOpen)openPage(0);setPanel('users');closePlan();}} disabled={Boolean(busy)||!status?.configured}>♙ <span>用户管理</span></button>
+      <button className={toolboxOpen?'nav current':'nav'} onClick={()=>{if(trashOpen)openPage(0);setPanel('toolbox');closePlan();}}
         disabled={Boolean(busy)||!status?.configured}>▣ <span>工具箱</span></button></>}
       <div className="rail-label tag-heading">标签</div>
       {available.map(tag=><button className={`nav tag ${activeTags.includes(tag)?'chosen':''}`} key={tag} onClick={()=>{
         if(trashOpen)openPage(0);
         else setPage(0);
-        setPanel('library');setPlan(undefined);
+        setPanel('library');closePlan();
         setActiveTags(list=>list.includes(tag)?list.filter(item=>item!==tag):[...list,tag]);
       }} disabled={Boolean(busy)}># <span>{tag}</span></button>)}
       <div className="spacer"/>
-      {!web&&<button className="nav" disabled={!status||Boolean(busy)} onClick={()=>void action('正在打开日志',()=>api.openLogs())}>≡ <span>运行日志</span></button>}
-      <div className="connection"><span className={status?.configured?'online':''}/>{web?'':'本地'}{status?.configured?'库已连接':'库未连接'}</div>
+      {web&&<DownloadClient className="nav" reportError={setError}/>}
+      {desktop&&<DesktopUpdateButton disabled={Boolean(busy)||publishJobs.some(job=>!job.error)}
+        className="nav" report={setNotice} reportError={setError}
+        onBusy={checking=>setBusy(checking?'正在检查或下载客户端更新':'')}/>}
     </aside>
     <main className="main">
-      <header><div className="title">{settingsOpen?'库设置':toolboxOpen?'工具箱':plan?'导入预检':trashOpen?'回收站':'全部模板'}</div>
+      <header className="workspace-header"><div className="title">{usersOpen?'用户管理':toolboxOpen?'工具箱':plan?'导入预检':trashOpen?'回收站':'全部模板'}</div>
         {libraryOpen&&!plan&&status?.configured&&<div className="toolbar">
           <input className="search" type="search" aria-label="搜索模板名称或标签" placeholder="搜索模板名称或标签" maxLength={100} value={search} onChange={event=>{setSearch(event.target.value);setPage(0);}}/>
-          {!web&&<><button disabled={Boolean(busy)} onClick={()=>void importPaths(()=>api.pickSource())}>选择文件</button>
-          <button className="primary" disabled={Boolean(busy)} onClick={()=>void folders()}>＋ 导入目录</button></>}
+          {desktop&&admin&&<>
+            <button disabled={Boolean(busy)} onClick={()=>pick(false)}>选择文件</button>
+            <button className="primary" disabled={Boolean(busy)} onClick={()=>pick(true)}>选择目录</button>
+          </>}
         </div>}
+        <AccountMenu user={user} disabled={Boolean(busy)||publishJobs.some(job=>!job.error)} logout={logout}/>
       </header>
       {error&&<div role="alert" className="banner error">{error}<button onClick={()=>setError('')} aria-label="关闭错误">×</button></div>}
       {notice&&<div role="status" className="banner">{notice}<button onClick={()=>setNotice('')} aria-label="关闭提示">×</button></div>}
-      {publishJobs.length>0&&<PublishQueue jobs={publishJobs} progress={archiveProgress}
-        dismiss={id=>setPublishJobs(jobs=>jobs.filter(job=>job.id!==id))}/>}
-      {busy&&(packProgress && toolboxOpen
-        ? <PackStatus progress={packProgress}/>
-        : <div className="busy" role="status">{busy}</div>)}
-      {settingsOpen&&<SettingsView key={String(status?.configured)} initial={{...defaults,...status?.settings}} warning={status?.warning}
-        working={Boolean(busy)} connected={Boolean(status?.configured)} save={save} backup={backup}
-        migrate={migrateStorage} restoreDatabase={restoreDatabase}/>}
-      {toolboxOpen&&<Toolbox working={Boolean(busy)} pack={ids=>action('正在压缩所选模板，请保持应用运行',async()=>{
-        const result = await api.packExisting(ids);
-        setSelected(undefined);setRevision(value=>value+1);
-        return result;
-      })}/>}
-      {libraryOpen&&plan&&<ImportView plan={plan} working={Boolean(busy)} close={()=>setPlan(undefined)}
-        addFolders={()=>void importPaths(()=>api.pickDirectories(),true)}
-        addFiles={()=>void importPaths(()=>api.pickSource(),true)}
-        publish={(title,tags,preview,paths,archives)=>enqueuePublish({id:plan.id,title,tags,preview,paths,archives})}/>}
+      {publishJobs.length>0&&<PublishQueue jobs={publishJobs} progress={archiveProgress} transfers={transferProgress}
+        retry={input=>enqueuePublish(input)}
+        dismiss={id=>{void api.discardPlan(id).catch(()=>undefined);if(desktop)void desktop.discardDraft(id);setPublishJobs(jobs=>jobs.filter(job=>job.id!==id));}}/>}
+      {busy&&<div className="busy" role="status">{busy}</div>}
+      {usersOpen&&<UsersView current={user.username}/>}
+      {toolboxOpen&&<section className="content toolbox">
+        <div className="toolbar"><button type="button" disabled={Boolean(busy)} onClick={()=>void backup()}>备份数据库</button></div>
+      </section>}
+      {desktop&&libraryOpen&&plan&&<ImportView plan={plan} working={Boolean(busy)} close={closePlan}
+        addFolders={()=>pick(true,true)}
+        addFiles={()=>pick(false,true)}
+        publish={(title,tags,preview,paths,selection)=>enqueuePublish({id:plan.id,title,tags,preview,paths,selection})}/>}
       {trashOpen&&status?.configured&&<section className="content trash-list">
         {pagination}
         {pageLoading?<p role="status">正在加载回收站…</p>:items.length===0?<div className="empty"><h2>回收站为空</h2></div>:items.map(item=><div key={item.id} className="trash-row">
@@ -301,35 +324,36 @@ function App() {
       {libraryOpen&&!plan&&status?.configured&&<div className="body">
         <section className="catalog">
           <div className="library-head"><span>{items.length} 个模板</span>
+            <label className="grid-density"><span>缩略图</span><input type="range" aria-label="缩略图大小" min={0} max={maxCardZoom} value={cardZoom}
+              onChange={event=>setCardZoom(Number(event.target.value))}/></label>
             {activeTags.length>0&&<div className="filter">
               <label className="sr" htmlFor="mode">标签匹配模式</label>
               <select id="mode" value={mode} onChange={e=>{setMode(e.target.value==='all'?'all':'any');setPage(0);}}><option value="any">匹配任一标签</option><option value="all">匹配全部标签</option></select>
               <button onClick={()=>{setActiveTags([]);setPage(0);}}>清除筛选</button></div>}
           </div>
           {pagination}
-          {pageLoading?<p role="status">正在加载模板…</p>:items.length===0?<div className="empty"><div className="empty-mark">▦</div><h2>{search||activeTags.length?'没有匹配的模板':web?'暂无已发布的模板':'导入你的第一套特效模板'}</h2>
-            {search||activeTags.length?<p>试试更改搜索词或标签。</p>:!web&&<p>把项目目录、HIP、NK 或 MOV 拖到这里。</p>}
-            {!web&&!search&&!activeTags.length&&<button className="primary" disabled={Boolean(busy)} onClick={()=>void folders()}>选择项目目录</button>}
+          {pageLoading?<p role="status">正在加载模板…</p>:items.length===0?<div className="empty"><div className="empty-mark">▦</div><h2>{search||activeTags.length?'没有匹配的模板':desktop&&admin?'导入你的第一套特效模板':'暂无已发布的模板'}</h2>
+            {search||activeTags.length?<p>试试更改搜索词或标签。</p>:desktop&&admin&&<p>把项目目录、HIP、NK 或 MOV 拖到这里。</p>}
+            {desktop&&admin&&!search&&!activeTags.length&&<button className="primary" disabled={Boolean(busy)} onClick={()=>pick(true)}>导入项目目录</button>}
           </div>:<TemplateGrid items={items} selected={selected?.id} disabled={Boolean(busy)}
             zoom={cardZoom} onZoom={changeCardZoom} open={id=>void open(id)}/>}
         </section>
         {selected&&<Detail key={selected.id} item={selected} working={Boolean(busy)} close={()=>setSelected(undefined)}
-          openDirectory={web?undefined:()=>void action('正在打开模板目录',()=>api.openTemplateDirectory(selected.id))}
-          setTags={tags=>saveMetadata('标签',async()=>{
-            await catalogApi.updateTags(selected.id,tags);
+          setTags={!admin?undefined:tags=>saveMetadata('标签',async()=>{
+            await api.updateTags(selected.id,tags);
             setRevision(value=>value+1);
-            const stored = await catalogApi.detail(selected.id);
+            const stored = await api.detail(selected.id);
             setSelected(current=>current?.id===stored.id ? {...current,tags:stored.tags} : current);
           })}
-          setDescription={description=>saveMetadata('描述',async()=>{
-            await catalogApi.updateDescription(selected.id,description);
+          setDescription={!admin?undefined:description=>saveMetadata('描述',async()=>{
+            await api.updateDescription(selected.id,description);
             setSelected(current=>current?.id===selected.id ? {...current,description} : current);
           })}
           exportPackage={mode=>void action('正在保存模板包',async()=>{
-            const file=await catalogApi.export(selected.id,mode);
+            const file=await api.export(selected.id,mode,selected.title);
             if(file)setNotice(`模板包已保存 · ${file}`);
           })}
-          moveToTrash={web?undefined:()=>void action('正在移入回收站',async()=>{
+          moveToTrash={!admin?undefined:()=>void action('正在移入回收站',async()=>{
             await pendingMetadata.current;
             await api.trash(selected.id);
             setItems(list=>list.filter(item=>item.id!==selected.id));setSelected(undefined);
@@ -337,7 +361,7 @@ function App() {
           })}/>}
       </div>}
       {!status&&!error&&<div className="empty" role="status">正在启动模板库…</div>}
-      {web&&status&&!status.configured&&<div className="empty" role="status">模板库暂未连接，请联系管理员。</div>}
+      {status&&!status.configured&&<div className="empty" role="status">模板库暂未连接，请联系管理员。</div>}
     </main>
     {dragging&&<div className="drop-layer" onDragLeave={()=>setDragging(false)}><div>{plan?'释放以添加到本次导入':'释放以扫描项目'}</div></div>}
   </div>;
@@ -350,11 +374,20 @@ function TemplateGrid({items,selected,disabled,zoom,onZoom,open}:{
   const grid = useRef<HTMLDivElement>(null);
   const [gridSize,setGridSize] = useState<{width:number;compactWidth:number}>();
   const [visibility,setVisibility] = useState<{items:Template[];ids:Set<string>}>();
+  const [hovered,setHovered] = useState<{items:Template[];id:string}>();
   const [foreground,setForeground] = useState(()=>!document.hidden);
   useEffect(()=>{
-    const sync = () => setForeground(!document.hidden);
+    const sync = () => {
+      setForeground(!document.hidden);
+      if (document.hidden) setHovered(undefined);
+    };
+    const clearHover = () => setHovered(undefined);
     document.addEventListener('visibilitychange',sync);
-    return ()=>document.removeEventListener('visibilitychange',sync);
+    window.addEventListener('blur',clearHover);
+    return ()=>{
+      document.removeEventListener('visibilitychange',sync);
+      window.removeEventListener('blur',clearHover);
+    };
   },[]);
   useEffect(()=>{
     const element = grid.current;
@@ -403,17 +436,28 @@ function TemplateGrid({items,selected,disabled,zoom,onZoom,open}:{
     : zoom>0 && width ? `repeat(auto-fill, ${width}px)` : undefined;
   return <div className="grid" ref={grid} style={{gridTemplateColumns:columns}}>
     {items.map(item=><button className={`card ${selected===item.id?'selected':''}`} data-template-id={item.id}
-      key={item.id} onClick={()=>open(item.id)} disabled={disabled}>
+      key={item.id} onClick={()=>{setHovered(undefined);open(item.id);}} disabled={disabled}
+      onPointerEnter={event=>{if(event.pointerType==='mouse')setHovered({items,id:item.id});}}
+      onPointerLeave={()=>setHovered(current=>current?.id===item.id?undefined:current)}>
       <div className="tile">
-        {foreground&&visibility?.items===items&&visibility.ids.has(item.id)&&<TemplateVideo src={previewUrl(item.id)}/>}
+        {foreground&&visibility?.items===items&&visibility.ids.has(item.id)&&<TemplateVideo src={previewUrl(item.id)}
+          playing={!disabled&&hovered?.items===items&&hovered.id===item.id}/>}
       </div>
       <div className="card-info"><strong>{item.title}</strong><span>{item.tags.slice(0,4).join(' · ')||`${item.files} 个文件`}</span></div>
     </button>)}
   </div>;
 }
 
-function TemplateVideo({src,controls=false,loop=!controls,onError}:{src:string;controls?:boolean;loop?:boolean;onError?:()=>void}) {
+function TemplateVideo({src,controls=false,loop=!controls,playing=false,onError}:{
+  src:string;controls?:boolean;loop?:boolean;playing?:boolean;onError?:()=>void;
+}) {
   const player = useRef<HTMLVideoElement>(null);
+  useEffect(()=>{
+    const video = player.current;
+    if (!video || controls) return;
+    if (playing) void video.play().catch(()=>undefined);
+    else video.pause();
+  },[playing,controls,src]);
   useEffect(()=>{
     const video = player.current;
     return ()=>{
@@ -424,16 +468,17 @@ function TemplateVideo({src,controls=false,loop=!controls,onError}:{src:string;c
     };
   },[]);
   return <video ref={player} className={controls?'preview':undefined} aria-hidden={controls?undefined:true}
-    aria-label={controls?'模板视频预览':undefined} controls={controls} autoPlay muted loop={loop} playsInline
+    aria-label={controls?'模板视频预览':undefined} controls={controls} preload="metadata" muted loop={loop} playsInline
     src={src} onError={onError}/>;
 }
 
-function PublishQueue({jobs,progress,dismiss}:{
-  jobs:PublishJob[];progress?:ArchiveProgress;dismiss:(id:string)=>void;
+function PublishQueue({jobs,progress,transfers,retry,dismiss}:{
+  jobs:PublishJob[];progress?:ArchiveProgress;transfers:Record<string,TransferProgress>;retry:(input:PublishInput)=>void;dismiss:(id:string)=>void;
 }) {
   const pending = jobs.filter(job=>job.error===undefined);
   const failed = jobs.filter(job=>job.error!==undefined);
   const [active,...waiting] = pending;
+  const transfer=active&&transfers[active.id];
   return <section className="busy archive-progress" aria-label="入库队列">
     <div className="archive-progress-heading">
       <strong>入库队列</strong>
@@ -441,11 +486,15 @@ function PublishQueue({jobs,progress,dismiss}:{
         {failed.length>0&&`${active?' · ':''}失败 ${failed.length} 个`}</span>
     </div>
     {active&&<p className="archive-current" title={active.title}>{active.title}</p>}
-    {active && (progress?.id===active.id ? <ArchiveStatus progress={progress}/> : <p>正在准备入库…</p>)}
+          {active && (progress?.id===active.id ? <ArchiveStatus progress={progress}/> : transfer ? <>
+        <p>正在上传选中的素材 · {progressBytes(transfer.received)} / {progressBytes(transfer.total)}</p>
+        <progress aria-label="素材上传进度" value={transfer.received} max={transfer.total||1}/>
+      </> : <p>正在准备入库…</p>)}
     {(waiting.length>0 || failed.length>0)&&<details className="publish-queue-details">
       <summary>查看等待和失败的模板</summary>
       <ul>{waiting.map(job=><li key={job.id}>{job.title} · 等待入库</li>)}
         {failed.map(job=><li key={job.id}>{job.title} · {job.error}
+          {job.input&&<button type="button" onClick={()=>retry(job.input!)}>重试</button>}
           <button type="button" onClick={()=>dismiss(job.id)} aria-label={`移除失败记录 ${job.title}`}>移除</button>
         </li>)}</ul>
     </details>}
@@ -454,18 +503,8 @@ function PublishQueue({jobs,progress,dismiss}:{
 
 const progressBytes = (value:number) => value ? bytes(value) : '0 B';
 
-function CompressionMeter({progress}: {progress:CompressionProgress}) {
-  const {archive,bytesRead,totalBytes,complete} = progress;
-  const percent = complete ? 100 : totalBytes ? Math.min(99,Math.floor(100*bytesRead/totalBytes)) : 0;
-  return <>
-    <progress aria-label="素材压缩进度" value={percent} max={100}/>
-    <p className="archive-current" title={archive}>{archive} · {progressBytes(bytesRead)} / {progressBytes(totalBytes)} · {percent}%</p>
-  </>;
-}
-
 function ArchiveStatus({progress}: {progress:ArchiveProgress}) {
-  const {stage,completed,total,bytesCopied,totalBytes,elapsedMs,currentFile,compression} = progress;
-  if (stage==='pack' && compression) return <><p>正在压缩素材</p><CompressionMeter progress={compression}/></>;
+  const {stage,completed,total,bytesCopied,totalBytes,elapsedMs,currentFile} = progress;
   if (stage==='register') return <p>正在登记模板</p>;
   const percent = Math.min(100,Math.floor(100*(totalBytes ? bytesCopied/totalBytes : completed/total)));
   return <>
@@ -478,178 +517,9 @@ function ArchiveStatus({progress}: {progress:ArchiveProgress}) {
   </>;
 }
 
-function PackStatus({progress}: {progress:PackProgress}) {
-  const {total,packed,skipped,failed,current} = progress;
-  const done = packed+skipped+failed;
-  const percent = current?.totalBytes ? Math.min(100,Math.floor(100*current.bytesRead/current.totalBytes)) : 0;
-  return <section className="busy archive-progress" aria-label="存储库压缩进度">
-    <div className="archive-progress-heading">
-      <strong>正在压缩所选模板</strong>
-      <span>已处理 {done} / {total} 个模板</span>
-    </div>
-    {current&&<>
-      <p className="archive-current" title={current.title}>{current.title} · {
-        current.stage==='copy' ? '正在复制并校验散文件'
-          : current.stage==='pack' ? '正在压缩素材' : '正在登记新版本'
-      }</p>
-      {current.compression ? <CompressionMeter progress={current.compression}/> : <>
-        <progress aria-label="当前模板素材处理进度" value={percent} max={100}/>
-        <p>已读取 {progressBytes(current.bytesRead)} / {progressBytes(current.totalBytes)} · {percent}%</p>
-      </>}
-    </>}
-    {(skipped>0||failed>0)&&<p>已压缩 {packed} 个 · 跳过 {skipped} 个 · 失败 {failed} 个</p>}
-  </section>;
-}
-
-function SettingsView({initial,working,connected,warning,save,backup,migrate,restoreDatabase}:{
-  initial:Settings;working:boolean;connected:boolean;warning?:string;save:(value:Settings)=>void;backup:()=>void;
-  migrate:(root:string)=>void;
-  restoreDatabase:()=>void;
-}) {
-  const [settings,setSettings] = useState(initial);
-  const [folderError,setFolderError] = useState('');
-  const [destination,setDestination] = useState<{source:string;root:string}>();
-  const migrationRoot = destination?.source===initial.root ? destination.root : undefined;
-  const update = <K extends keyof Settings>(key:K,value:Settings[K])=>setSettings(old=>({...old,[key]:value}));
-  async function choose(key:'root'|'backupDirectory'|'migration') {
-    setFolderError('');
-    try {
-      const value = await api.pickDirectory();
-      if (!value) return;
-      if (key==='migration') setDestination({source:initial.root,root:value});
-      else update(key,value);
-    }
-    catch(error){setFolderError(errorText(error));}
-  }
-  return <form className="settings content" onSubmit={event=>{
-    event.preventDefault();
-    if (!working) save({...settings,root:connected?initial.root:settings.root});
-  }}>
-    {!connected&&<><h1>连接你的本地模板库</h1><p className="muted">选择素材目录和 PostgreSQL 专用库。如果库还未创建，有建库权限的账号可以直接初始化。</p></>}
-    {warning&&<p role="alert" className="warning">{warning}</p>}
-    {folderError&&<p role="alert" className="warning">{folderError}</p>}
-    <section><h2>素材存储</h2><label htmlFor="root">库目录</label><div className="field-row">
-      <input id="root" required value={connected?initial.root:settings.root} onChange={e=>update('root',e.target.value)} readOnly={connected} placeholder="例如 D:\特效模板库"/>
-      <button type="button" disabled={working} onClick={()=>void choose(connected?'migration':'root')}>{connected?'修改存储路径':'选择目录'}</button></div>
-      {migrationRoot&&<>
-        <p>新目录 <strong>{migrationRoot}</strong></p>
-        <p className="muted">请选择空目录。校验完成后将切换素材库，原文件会保留。迁移前请退出使用原库的其他客户端。</p>
-        <div className="toolbar">
-          <button className="primary" type="button" disabled={working} onClick={()=>migrate(migrationRoot)}>复制并切换</button>
-          <button type="button" disabled={working} onClick={()=>setDestination(undefined)}>取消</button>
-        </div>
-      </>}
-    </section>
-    <section><h2>PostgreSQL</h2><div className="form-grid">
-      <label>主机<input required readOnly={connected} value={settings.host} onChange={e=>update('host',e.target.value)}/></label>
-      <label>端口<input required readOnly={connected} type="number" min="1" max="65535" value={settings.port} onChange={e=>update('port',Number(e.target.value))}/></label>
-      <label>数据库<input required readOnly={connected} value={settings.database} onChange={e=>update('database',e.target.value)}/></label>
-      <label>账号<input required readOnly={connected} value={settings.user} onChange={e=>update('user',e.target.value)}/></label>
-      <label>密码<input type="password" value={settings.password} placeholder={connected?'留空保留已保存密码':''} onChange={e=>update('password',e.target.value)} /></label>
-    </div></section>
-    <section><h2>数据库备份</h2><label htmlFor="backup-dir">备份目录</label><div className="field-row">
-      <input id="backup-dir" value={settings.backupDirectory} onChange={e=>update('backupDirectory',e.target.value)} placeholder="可选"/>
-      <button type="button" disabled={working} onClick={()=>void choose('backupDirectory')}>选择目录</button></div>
-      <div className="form-grid">
-        <label>每天执行时间<input type="time" value={settings.backupTime} onChange={e=>update('backupTime',e.target.value)}/></label>
-        <label>保留份数<input required type="number" min="1" max="365" value={settings.backupRetention} onChange={e=>update('backupRetention',Number(e.target.value))}/></label>
-      </div>
-      {connected&&<>
-        <p className="muted">增量恢复只导入新 ID。请先将对应素材复制到当前库的 templates 目录。</p>
-        <button type="button" disabled={working} onClick={restoreDatabase}>从备份增量恢复</button>
-      </>}
-    </section>
-    <div className="toolbar"><button className="primary" type="submit" disabled={working}>{connected?'保存设置':'连接并初始化'}</button>
-      {connected&&<button type="button" disabled={working||!initial.backupDirectory} onClick={backup}>立即备份</button>}</div>
-    <section>
-      <h2>关于特效模板库</h2>
-      <p>版本 {__APP_RELEASE__.version} · 作者 {__APP_RELEASE__.author}</p>
-      <p className="muted">{__APP_RELEASE__.copyright}</p>
-    </section>
-  </form>;
-}
-
-function Toolbox({working,pack}:{
-  working:boolean;pack:(ids:string[])=>Promise<PackExistingResult|undefined>;
-}) {
-  const [candidates,setCandidates] = useState<PackCandidate[]>();
-  const [selected,setSelected] = useState(new Set<string>());
-  const [scanning,setScanning] = useState(false);
-  const [error,setError] = useState('');
-  const [result,setResult] = useState<PackExistingResult>();
-  const selection = candidates?.filter(template=>selected.has(template.id))??[];
-  const size = (templates:PackCandidate[])=>templates.reduce((total,template)=>
-    total+template.archives.reduce((sum,archive)=>sum+archive.bytes,0),0);
-  async function scan() {
-    setScanning(true);setError('');
-    try {
-      setCandidates(await api.packCandidates());
-      setSelected(new Set());
-    } catch (err) {
-      setError(errorText(err));
-    } finally {setScanning(false);}
-  }
-  return <section className="content toolbox">
-    <div className="toolbar">
-      <button type="button" disabled={working||scanning} onClick={()=>{setResult(undefined);void scan();}}>压缩所有存储库</button>
-      {scanning&&<span role="status">正在扫描模板…</span>}
-    </div>
-    {error&&<p role="alert" className="warning">{error}</p>}
-    {result&&<section aria-live="polite">
-      <p>已压缩 {result.packed} 个模板 · 已跳过 {result.skipped} 个 · 失败 {result.failed.length} 个</p>
-      {result.failed.map(item=><p key={item.id} className="warning">{item.title} · {item.message}</p>)}
-    </section>}
-    {candidates&&<section>
-      <p>待处理 {candidates.length} 个模板 · 素材总大小 {bytes(size(candidates))}</p>
-      {candidates.length>0&&<>
-        <p className="muted">压缩后保留原版本。使用压缩素材前，请将 ZIP 解压到工程目录。</p>
-        <div className="toolbar">
-          <button type="button" disabled={working||scanning} onClick={()=>setSelected(
-            selected.size===candidates.length ? new Set() : new Set(candidates.map(template=>template.id))
-          )}>{selected.size===candidates.length?'取消全选':'全选'}</button>
-          <button type="button" className="primary" disabled={working||scanning||!selection.length} onClick={()=>void (async()=>{
-            const next = await pack(selection.map(template=>template.id));
-            if (next) {setResult(next);await scan();}
-          })()}>开始压缩</button>
-          <span>已选 {selection.length} 个 · {bytes(size(selection))}</span>
-        </div>
-        <div className="file-list">
-          {candidates.map(template=><label className="file-row pack-row" key={template.id}>
-            <input type="checkbox" checked={selected.has(template.id)} disabled={working||scanning} onChange={event=>{
-              const checked = event.target.checked;
-              setSelected(previous=>{
-                const next = new Set(previous);
-                if (checked) next.add(template.id);
-                else next.delete(template.id);
-                return next;
-              });
-            }}/>
-            <span className="file-location">
-              <span title={template.title}>{template.title}{template.trashed?'（回收站）':''}</span>
-              <small>{template.archives.map(archive=>`${archive.name} · ${archive.files} 个文件 · ${bytes(archive.bytes)}`).join(' / ')}</small>
-            </span>
-          </label>)}
-        </div>
-      </>}
-    </section>}
-  </section>;
-}
-
-const importFileGroups = [
-  {id:'render',label:'Render 序列'},
-  {id:'abc',label:'ABC 缓存'},
-] as const;
-
-type ImportFileGroup = typeof importFileGroups[number]['id'];
-
-function importFileGroup(file:SourceFile):ImportFileGroup|undefined {
-  if (file.archiveZip==='abc.zip') return 'abc';
-  if (file.kind==='image' && file.archivePath.startsWith('render/')) return 'render';
-}
-
-function ImportView({plan,working,close,addFolders,addFiles,publish}:{
-  plan:Plan;working:boolean;close:()=>void;addFolders:()=>void;addFiles:()=>void;
-  publish:(title:string,tags:string[],preview:string,paths:string[],archives:ArchiveName[])=>void;
+function ImportView({plan,localFiles,working,close,addFolders,addFiles,publish}:{
+  plan:Plan;localFiles?:Map<string,File>;working:boolean;close:()=>void;addFolders:()=>void;addFiles?:()=>void;
+  publish:(title:string,tags:string[],preview:string,paths:string[],selection:ImportSelection)=>void;
 }) {
   const previousPlan = useRef(plan);
   const [title,setTitle] = useState(plan.title);
@@ -657,8 +527,8 @@ function ImportView({plan,working,close,addFolders,addFiles,publish}:{
   const [tagDraft,setTagDraft] = useState('');
   const [preview,setPreview] = useState(plan.preview??'');
   const [previewError,setPreviewError] = useState('');
-  const [selected,setSelected] = useState(()=>new Set(plan.files.filter(file=>file.keep||importFileGroup(file)).map(file=>file.path)));
-  const [archiveChoices,setArchiveChoices] = useState<Partial<Record<ArchiveName,boolean>>>({});
+  const [selected,setSelected] = useState(()=>new Set(plan.files.filter(file=>file.keep).map(file=>file.path)));
+  const [selection,setSelection] = useState<ImportSelection>({sequence:'sample',abc:false});
   const [filter,setFilter] = useState('');
   const [page,setPage] = useState(0);
   useEffect(()=>{
@@ -672,16 +542,9 @@ function ImportView({plan,working,close,addFolders,addFiles,publish}:{
     });
     setSelected(current=>{
       const previousFiles = new Map(previous.files.map(file=>[file.sourcePath,file]));
-      const previousGroups = new Map<ImportFileGroup,boolean>();
-      for (const file of previous.files) {
-        const group = importFileGroup(file);
-        if (group) previousGroups.set(group,Boolean(previousGroups.get(group)||current.has(file.path)));
-      }
       return new Set(plan.files.filter(file=>{
-        const group = importFileGroup(file);
         const old = previousFiles.get(file.sourcePath);
-        if (old && (!group||importFileGroup(old)===group)) return current.has(old.path);
-        return group ? previousGroups.get(group)!==false : file.keep;
+        return old ? current.has(old.path) : file.keep;
       }).map(file=>file.path));
     });
     setPage(0);
@@ -689,17 +552,20 @@ function ImportView({plan,working,close,addFolders,addFiles,publish}:{
   const search = filter.trim().toLowerCase();
   const visible = search ? plan.rows.filter(row=>row.label.toLowerCase().includes(search) ||
     row.archiveLabel.toLowerCase().includes(search) || row.paths.some(file=>file.toLowerCase().includes(search))) : plan.rows;
-  const groupPaths:Record<ImportFileGroup,string[]> = {render:[],abc:[]};
-  for (const file of plan.files) {
-    const group = importFileGroup(file);
-    if (group) groupPaths[group].push(file.path);
-  }
-  const chosen = plan.files.filter(file=>selected.has(file.path));
-  const sizes = archiveSizes(chosen);
-  const archiveOptions = [...new Set<ArchiveName>([...archiveNames,...archiveSizes(plan.files).keys()])];
-  const archives = archiveOptions.filter(name=>sizes.has(name)&&(archiveChoices[name]??true));
-  const previewSrc = plan.files.some(file=>file.path===preview&&file.kind==='movie')
-    ? `vfx-media://scan-preview/${plan.id}?${new URLSearchParams({path:preview})}` : '';
+  const managed = new Map(plan.files.map(file=>[file.path,managedImportFile(file,selection)]));
+  const isChosen = (file:string) => managed.get(file) ?? selected.has(file);
+  const chosen = plan.files.filter(file=>isChosen(file.path));
+  const previewFile=plan.files.find(file=>file.path===preview&&file.kind==='movie');
+  const localPreview=previewFile&&localFiles?.get(previewFile.sourcePath);
+  const [previewObject,setPreviewObject]=useState<{file:File;url:string}>();
+  useEffect(()=>{
+    if (!localPreview) return;
+    const url=URL.createObjectURL(localPreview);
+    setPreviewObject({file:localPreview,url});
+    return ()=>URL.revokeObjectURL(url);
+  },[localPreview]);
+  const previewSrc=web ? (previewObject?.file===localPreview?previewObject?.url:'')??''
+    : previewFile ? `vfx-media://scan-preview/${plan.id}?`+new URLSearchParams({path:preview}) : '';
   const selectPaths = (paths:string[],checked:boolean)=>setSelected(previous=>{
     const next = new Set(previous);
     for (const file of paths) {
@@ -713,17 +579,17 @@ function ImportView({plan,working,close,addFolders,addFiles,publish}:{
     if (working || !selected.has(preview)) return;
     const next = mergeTags(tags,tagDraft);
     setTags(next);setTagDraft('');
-    publish(title,next,preview,chosen.map(file=>file.path),archives);
+    publish(title,next,preview,chosen.map(file=>file.path),selection);
   }}>
     <div className="content import-scroll">
       <div className="import-sources">
         {plan.sources.length>1?<details className="muted path">
           <summary>已选择 {plan.sources.length} 个来源</summary>
-          <ul>{plan.sources.map(source=><li key={source}>{source}</li>)}</ul>
+          <ul>{plan.sources.map((source,index)=><li key={source+index}>{source}</li>)}</ul>
         </details>:<p className="muted path">{plan.root}</p>}
         <div className="toolbar">
           <button type="button" disabled={working} onClick={addFolders}>添加目录</button>
-          <button type="button" disabled={working} onClick={addFiles}>添加文件</button>
+          {addFiles&&<button type="button" disabled={working} onClick={addFiles}>添加文件</button>}
         </div>
       </div>
       <div className="form-grid">
@@ -746,32 +612,22 @@ function ImportView({plan,working,close,addFolders,addFiles,publish}:{
         <input type="search" placeholder="筛选相对路径" aria-label="筛选相对路径" value={filter} onChange={e=>{setFilter(e.target.value);setPage(0);}}/></div>
       <div className="toolbar archive-options" role="group" aria-label="入库文件类型">
         <span className="muted">入库内容</span>
-        {importFileGroups.map(({id,label})=>{
-          const paths = groupPaths[id];
-          const all = paths.length>0&&paths.every(file=>selected.has(file));
-          const some = !all&&paths.some(file=>selected.has(file));
-          return <label key={id}>
-            <input type="checkbox" checked={all} disabled={working||!paths.length}
-              ref={input=>{if(input) input.indeterminate=some;}}
-              onChange={event=>selectPaths(paths,event.target.checked)}/><span>{label}</span>
-          </label>;
-        })}
-      </div>
-      <div className="toolbar archive-options" role="group" aria-label="入库压缩选项">
-        {archiveOptions.map(name=><label key={name}>
-          <input type="checkbox" checked={archives.includes(name)} disabled={working||!sizes.has(name)} onChange={event=>{
-            const checked = event.target.checked;
-            setArchiveChoices(previous=>({...previous,[name]:checked}));
-          }}/><span title={name}>压缩为 {name}{sizes.has(name)&&`（${bytes(sizes.get(name)??0)}）`}</span>
-        </label>)}
+        <span>渲染序列</span>
+        <label><input type="radio" name="render-sequence" checked={selection.sequence==='all'} disabled={working}
+          onChange={()=>setSelection(current=>({...current,sequence:'all'}))}/>完整</label>
+        <label><input type="radio" name="render-sequence" checked={selection.sequence==='sample'} disabled={working}
+          onChange={()=>setSelection(current=>({...current,sequence:'sample'}))}/>首中尾帧</label>
+        <label><input type="checkbox" checked={selection.abc} disabled={working}
+          onChange={event=>setSelection(current=>({...current,abc:event.target.checked}))}/>ABC 缓存</label>
       </div>
       <div className="file-list">
         {visible.slice(page*100,page*100+100).map(row=>{
-          const all = row.paths.every(file=>selected.has(file));
-          const some = !all && row.paths.some(file=>selected.has(file));
+          const all = row.paths.every(isChosen);
+          const some = !all && row.paths.some(isChosen);
+          const editable = row.paths.filter(file=>managed.get(file)===undefined);
           return <label className="file-row" key={row.paths[0]}>
-            <input type="checkbox" checked={all} disabled={working} ref={input=>{if(input) input.indeterminate=some;}}
-              onChange={event=>selectPaths(row.paths,event.target.checked)}/>
+            <input type="checkbox" checked={all} disabled={working||!editable.length} ref={input=>{if(input) input.indeterminate=some;}}
+              onChange={event=>selectPaths(editable,event.target.checked)}/>
             <span className="file-location">
               <span title={row.label}>{row.label}</span>
               {row.archiveLabel!==row.label&&<small title={row.archiveLabel}>归档到 {row.archiveLabel}</small>}
@@ -784,15 +640,15 @@ function ImportView({plan,working,close,addFolders,addFiles,publish}:{
         <span>{page+1} / {Math.ceil(visible.length/100)}</span><button type="button" disabled={(page+1)*100>=visible.length} onClick={()=>setPage(page+1)}>下一页</button></div>}
     </div>
     <footer className="import-actions">
-      <p className="muted">按整组序列或自定义目录勾选。{archives.length>0&&`素材将打包为 ${archives.join('、')}，使用前解压到工程目录。`}{chosen.some(file=>file.archivePath!==file.path)&&'整理后的路径有变化，请在 Houdini 或 Nuke 检查并重连相关引用。'}</p>
+      <p className="muted">按整组序列或自定义目录勾选。{chosen.some(file=>file.archivePath!==file.path)&&'整理后的路径有变化，请在 Houdini 或 Nuke 检查并重连相关引用。'}</p>
       <div className="toolbar"><button type="button" disabled={working} onClick={close}>取消</button><button type="submit" className="primary" disabled={working||!selected.has(preview)}>发布模板</button></div>
     </footer>
   </form>;
 }
 
 function Detail({item,working,close,setTags,setDescription,exportPackage,moveToTrash,openDirectory}:{
-  item:TemplateDetail;working:boolean;close:()=>void;setTags:(tags:string[])=>Promise<boolean>;
-  setDescription:(description:string)=>Promise<boolean>;
+  item:TemplateDetail;working:boolean;close:()=>void;setTags?:(tags:string[])=>Promise<boolean>;
+  setDescription?:(description:string)=>Promise<boolean>;
   exportPackage:(mode:'slim'|'full')=>void;moveToTrash?:()=>void;openDirectory?:()=>void;
 }) {
   const descriptionId = useId();
@@ -807,6 +663,7 @@ function Detail({item,working,close,setTags,setDescription,exportPackage,moveToT
   const archives = item.manifest.filter(file=>file.entries?.length).map(file=>file.path);
 
   async function updateTags(tags:string[],submitted?:boolean) {
+    if (!setTags) return;
     if (tags.length===item.tags.length) {
       if (submitted) setTagDraft('');
       return;
@@ -818,7 +675,7 @@ function Detail({item,working,close,setTags,setDescription,exportPackage,moveToT
   }
 
   async function updateDescription() {
-    if (savingDescription || descriptionDraft===item.description) return;
+    if (!setDescription || savingDescription || descriptionDraft===item.description) return;
     setSavingDescription(true);
     await setDescription(descriptionDraft);
     setSavingDescription(false);
@@ -828,7 +685,10 @@ function Detail({item,working,close,setTags,setDescription,exportPackage,moveToT
     <div className="detail-head"><h2>{item.title}</h2><button onClick={close} aria-label="关闭模板详情">×</button></div>
     <TemplateVideo src={previewUrl(item.id)} controls onError={()=>setMediaError(true)}/>
     {mediaError&&<p className="warning">当前{web?'浏览器':'桌面播放器'}无法预览此 MOV，可通过模板包打开原文件。</p>}
-    <div className="detail-fields">
+    {!setTags?<div className="detail-fields">
+      <div className="description-field"><span>标签</span><p>{item.tags.join(' · ') || '—'}</p></div>
+      <div className="description-field"><span>描述</span><p className="description-text">{item.description || '—'}</p></div>
+    </div>:<div className="detail-fields">
       <TagField tags={item.tags} draft={tagDraft} disabled={working||savingTags}
         onTags={(tags,submitted)=>void updateTags(tags,submitted)} onDraft={setTagDraft}/>
       <label className="description-field" htmlFor={descriptionId}>描述
@@ -840,7 +700,7 @@ function Detail({item,working,close,setTags,setDescription,exportPackage,moveToT
             event.currentTarget.blur();
           }}/>
       </label>
-    </div>
+    </div>}
     <div className="toolbar detail-actions">
       <button disabled={working} onClick={openDirectory??(()=>directory.current?.showModal())}>打开模板目录</button>
       <button disabled={working} onClick={()=>exportPackage('slim')}>导出精简包</button>

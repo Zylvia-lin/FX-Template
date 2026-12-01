@@ -4,7 +4,7 @@ import { createReadStream, existsSync } from 'node:fs';
 import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyBaseLogger } from 'fastify';
-import type { BackupResult, Settings } from '../contracts';
+import type { BackupResult, Settings } from '../shared/contracts';
 
 const stamp = (date: Date) => [
   date.getFullYear(), date.getMonth()+1, date.getDate(),
@@ -96,7 +96,8 @@ export class Backups {
     log.info('backup.started');
     try {
       await mkdir(backupDirectory,{recursive:true});
-      await runPgTool('pg_dump',['--format=custom','--no-acl','--no-owner','--no-password','--host',host,'--port',String(port),'--username',user,'--dbname',database,'--file',temporary],password);
+      await runPgTool('pg_dump',['--format=custom','--no-acl','--no-owner','--no-password','--exclude-table-data=public.vfx_sessions',
+        '--host',host,'--port',String(port),'--username',user,'--dbname',database,'--file',temporary],password);
       await runPgTool('pg_restore',['--list',temporary]);
       const hash = createHash('sha256');
       for await (const chunk of createReadStream(temporary)) hash.update(chunk);

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
-import type { CatalogFilters } from '../contracts';
+import type { CatalogFilters } from '../../shared/contracts';
 
 export async function writeJson(file:string,value:unknown) {
   const temporary = file+`.${randomUUID()}.tmp`;

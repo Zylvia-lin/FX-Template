@@ -1,5 +1,4 @@
 export type FileKind = 'houdini' | 'nuke' | 'cache' | 'image' | 'texture' | 'hda' | 'movie' | 'other';
-export const archiveNames = ['render.zip','abc.zip'] as const;
 export type ArchiveName = `${string}.zip`;
 
 export interface SourceFile {
@@ -8,19 +7,12 @@ export interface SourceFile {
   archivePath: string;
   customDirectory?: string;
   archiveZip?: ArchiveName;
+  renderFrame?: 'sample' | 'other';
   bytes: number;
   modified: number;
   kind: FileKind;
   keep: boolean;
   reason: string;
-}
-
-export function archiveSizes(files: SourceFile[]) {
-  const sizes = new Map<ArchiveName,number>();
-  for (const {archiveZip,bytes} of files) {
-    if (archiveZip) sizes.set(archiveZip,(sizes.get(archiveZip)??0)+bytes);
-  }
-  return sizes;
 }
 
 export interface Sequence {
@@ -95,6 +87,18 @@ export interface PublishInput {
   preview: string;
   paths: string[];
   archives?: ArchiveName[];
+  selection?: ImportSelection;
+}
+
+export interface ImportSelection {
+  sequence: 'all' | 'sample';
+  abc: boolean;
+}
+
+export function managedImportFile(file: Pick<SourceFile,'path'|'renderFrame'>, selection: ImportSelection) {
+  if (/\.abc$/iu.test(file.path)) return selection.abc;
+  if (file.renderFrame) return selection.sequence==='all' || file.renderFrame==='sample';
+  return undefined;
 }
 
 export interface BackupResult {
@@ -109,73 +113,63 @@ export interface RestoreResult {
   unavailable: number;
 }
 
-export interface PackExistingResult {
-  packed: number;
-  skipped: number;
-  failed: Array<{id:string;title:string;message:string}>;
-}
-
-export interface PackCandidate {
-  id:string;
-  title:string;
-  trashed:boolean;
-  archives:Array<{name:ArchiveName;files:number;bytes:number}>;
-}
-
 export interface ArchiveProgress {
   id: string;
-  stage: 'copy' | 'pack' | 'register';
+  stage: 'copy' | 'register';
   completed: number;
   total: number;
   bytesCopied: number;
   totalBytes: number;
   elapsedMs: number;
   currentFile?: {path: string; bytesCopied: number; totalBytes: number};
-  compression?: CompressionProgress;
 }
 
-export interface CompressionProgress {
-  archive: ArchiveName;
-  bytesRead: number;
-  totalBytes: number;
-  complete: boolean;
-}
-
-export interface PackProgress {
-  type: 'pack-existing';
-  total:number;
-  packed:number;
-  skipped:number;
-  failed:number;
-  current?: {
-    title:string;
-    stage:ArchiveProgress['stage'];
-    compression?:CompressionProgress;
-    bytesRead:number;
-    totalBytes:number;
-  };
-}
-
-export type DesktopProgress = ArchiveProgress | PackProgress;
+export type DesktopProgress = ArchiveProgress;
 
 export interface CatalogFilters {
   mode: 'all' | 'any';
   tags: string[];
 }
 
-export interface DesktopApi {
-  status(): Promise<{ configured: boolean; settings?: Omit<Settings, 'password'>; logPath: string; warning?: string }>;
+export interface UserAccount {
+  username: string;
+  role: 'admin' | 'viewer';
+  enabled: boolean;
+  mustChangePassword?: boolean;
+}
+
+export interface UserInput extends Omit<UserAccount,'mustChangePassword'> {
+  password?: string;
+}
+
+export interface DesktopBridge {
+  request(route:string,method:string,body?:unknown):Promise<unknown>;
+  address():Promise<string>;
+  setAddress(url:string):Promise<void>;
+  checkUpdate(address?:string):Promise<{current:string;latest?:string;installing?:boolean}>;
+  loadCatalogFilters():Promise<CatalogFilters>;
+  saveCatalogFilters(filters:CatalogFilters):Promise<void>;
+  pickDirectories():Promise<string[]>;
+  pickSource():Promise<string[]>;
+  inspect(paths:string[],previousPlanId?:string):Promise<Plan>;
+  discardDraft(id:string):Promise<void>;
+  publishDraft(input:PublishInput):Promise<Template>;
+  export(id:string,mode:'slim'|'full',title:string):Promise<string|undefined>;
+  pathsForDrop(files:File[]):string[];
+}
+
+export interface FrontendApi {
+  status(): Promise<{configured:boolean}>;
+  session():Promise<{user:UserAccount|null}>;
+  login(username:string,password:string):Promise<{user:UserAccount}>;
+  changePassword(password:string,currentPassword?:string):Promise<void>;
+  logout():Promise<void>;
+  users():Promise<UserAccount[]>;
+  writeUser(input:UserInput,create:boolean):Promise<UserAccount>;
+  deleteUser(username:string):Promise<void>;
   loadCatalogFilters(): Promise<CatalogFilters>;
   saveCatalogFilters(filters: CatalogFilters): Promise<void>;
-  configure(settings: Settings): Promise<void>;
-  migrateStorage(root: string): Promise<void>;
-  packCandidates(): Promise<PackCandidate[]>;
-  packExisting(ids:string[]): Promise<PackExistingResult>;
-  pickDirectory(): Promise<string | undefined>;
-  pickDirectories(): Promise<string[]>;
-  pickSource(): Promise<string[]>;
-  scan(paths: string[], previousPlanId?: string): Promise<Plan>;
-  publish(input: PublishInput): Promise<Template>;
+  discardPlan(id:string):Promise<void>;
   list(input: {search: string; tags: string[]; mode: 'all' | 'any'; trashed?: boolean; page?: number}): Promise<{items: Template[]; tags: string[]; hasNext: boolean}>;
   detail(id: string): Promise<TemplateDetail>;
   updateTags(id: string, tags: string[]): Promise<void>;
@@ -183,10 +177,6 @@ export interface DesktopApi {
   trash(id: string): Promise<void>;
   restore(id: string): Promise<void>;
   backup(): Promise<BackupResult>;
-  restoreDatabase(): Promise<RestoreResult | undefined>;
-  export(id: string, mode: 'slim' | 'full'): Promise<string | undefined>;
-  openTemplateDirectory(id: string): Promise<void>;
-  openLogs(): Promise<void>;
-  onProgress(listener: (event: DesktopProgress) => void): () => void;
-  pathsForDrop(files: File[]): string[];
+  export(id: string, mode: 'slim' | 'full', title:string): Promise<string | undefined>;
+  progress(id:string):Promise<{progress:DesktopProgress|null}>;
 }

@@ -6,7 +6,7 @@ import { Transform, type PassThrough } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import Fastify, { LogController, type FastifyReply } from 'fastify';
 import { ZipFile } from 'yazl';
-import type { DesktopProgress, PublishInput, Settings } from '../contracts';
+import type { DesktopProgress, PublishInput, Settings } from '../shared/contracts';
 import { openLibrary, type Library } from './library';
 import { Backups } from './backup';
 
@@ -27,6 +27,8 @@ export function createServer(options: {
   loadSettings:()=>Promise<Settings | undefined>;
   saveSettings:(s:Settings)=>Promise<void>;
   progress:(event:DesktopProgress)=>void;
+  initializeMissing?:boolean;
+  uploadRoot?:string;
 }) {
   const app = Fastify({
     logger:{file:options.logPath,redact:['req.headers.authorization','password','*.password']},
@@ -140,30 +142,17 @@ export function createServer(options: {
     if (migrating) throw new Error('素材库正在迁移，请稍后再扫描');
     if (reconnecting) throw new Error('数据库连接正在更新，请稍后再扫描');
     importing++;
-    try { return await active().scan(request.body.paths,request.body.previousPlanId); }
+    try { return await active().scan(request.body.paths,request.body.previousPlanId,options.uploadRoot); }
     finally { importing--; }
   });
-  app.get('/tools/compress-storage',async()=>active().packCandidates());
-  app.post<{Body:{ids:string[]}}>('/tools/compress-storage',{
-    schema:{body:allRequired({ids:{type:'array',minItems:1,uniqueItems:true,items:uuid}})},
-  },async request=>{
-    const current = active();
-    if (configuring || importing) throw new Error('请等待库维护或模板入库完成');
-    configuring = migrating = true;
-    backups?.stop();
-    try {
-      await backups?.waitForCurrent();
-      return await current.packExisting(request.body.ids,options.progress);
-    } finally {
-      configuring = migrating = false;
-      backups?.start();
-    }
-  });
+  app.route({method:['GET','POST'],url:'/tools/compress-storage',
+    handler:(_request,reply)=>reply.code(410).send({message:'压缩功能已移除'})});
   app.post<{Body:PublishInput}>('/publish',{schema:{body:{
     type:'object',required:['id','title','tags','preview','paths'],additionalProperties:false,
     properties:{id:uuid,title:shortString,tags,preview:shortStringWithPath(),
       paths:{type:'array',minItems:1,maxItems:200000,items:shortStringWithPath()},
-      archives:{type:'array',uniqueItems:true,items:{...shortStringWithPath(),pattern:'\\.zip$'}}},
+      archives:{type:'array',uniqueItems:true,items:{...shortStringWithPath(),pattern:'\\.zip$'}},
+      selection:allRequired({sequence:{enum:['all','sample']},abc:{type:'boolean'}})},
   }}},async request => {
     if (migrating) throw new Error('素材库正在迁移，请稍后再入库');
     if (reconnecting) throw new Error('数据库连接正在更新，请稍后再入库');
@@ -288,7 +277,7 @@ export function createServer(options: {
         if (!failed) log.warn('export.connection_closed');
       }
     });
-    archive.addBuffer(Buffer.from(JSON.stringify({formatVersion:1,mode,template,included:files.map(file=>file.path)},null,2)),'manifest.json');
+    archive.addBuffer(Buffer.from(JSON.stringify({formatVersion:1,mode,template,included:files.map(file=>file.path)},null,2)),'manifest.json',{compress:false});
     for (const file of files) {
       archive.addReadStreamLazy(`project/${file.path}`,{compress:false,size:file.bytes},callback => {
         const hash = createHash('sha256');
@@ -313,11 +302,11 @@ export function createServer(options: {
     await library?.close();
   });
 
-  return {app,configured:()=>Boolean(library),async initialize() {
+  return {app,configured:()=>Boolean(library),rememberPlan:(plan:Parameters<Library['rememberPlan']>[0])=>active().rememberPlan(plan),async initialize() {
     try {
       settings = await options.loadSettings();
       if (settings) {
-        library = await openLibrary(settings,app.log);
+        library = await openLibrary(settings,app.log,options.initializeMissing);
         if (invalidBackupDirectory(settings.backupDirectory)) {
           warning = '已暂停数据库备份。请在库设置中选择绝对路径的备份目录。';
           app.log.warn({module:'backup'},'backup.invalid_directory');

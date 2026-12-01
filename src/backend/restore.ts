@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { FastifyBaseLogger } from 'fastify';
 import type pg from 'pg';
-import type { TemplateDetail } from '../contracts';
+import type { TemplateDetail } from '../shared/contracts';
 import { runPgTool } from './backup';
 import { nativePath } from './scanner';
 

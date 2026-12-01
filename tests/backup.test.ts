@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { FastifyBaseLogger } from 'fastify';
-import { Backups } from '../src/service/backup';
+import { Backups } from '../src/backend/backup';
 
 test('手动备份结束后，下一次调度仍会执行到期的定时备份', async t => {
   const directory = await mkdtemp(path.join(tmpdir(),'vfx-backup-'));

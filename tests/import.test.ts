@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import pg from 'pg';
-import { scanSources, nativePath } from '../src/service/scanner';
-import { createServer } from '../src/service/server';
-import type { ArchiveProgress, PackProgress, Plan, Settings, Template, TemplateDetail } from '../src/contracts';
+import { scanSources, nativePath } from '../src/backend/scanner';
+import { createServer } from '../src/backend/server';
+import type { ArchiveProgress, Plan, Settings, Template, TemplateDetail } from '../src/shared/contracts';
+import { managedImportFile } from '../src/shared/contracts';
 
 async function fixture() {
   const base = await mkdtemp(path.join(tmpdir(),'vfx-test-'));
@@ -34,26 +34,40 @@ async function fixture() {
   return {base,source,root:path.join(base,'library')};
 }
 
+test('每组渲染序列默认选取实际首帧、时间中点附近一帧和尾帧，ABC 独立选择',async t=>{
+  const {base,source,root} = await fixture();
+  t.after(()=>rm(base,{recursive:true,force:true}));
+  for (const frame of [1002,1006,1008,1010]) await writeFile(path.join(source,'render',`fx.${frame}.exr`),'frame');
+  const plan = await scanSources([source],root);
+  const frames = plan.files.filter(file=>/^render\/fx\./.test(file.path));
+  assert.deepEqual(frames.filter(file=>managedImportFile(file,{sequence:'sample',abc:false})).map(file=>file.path),
+    ['render/fx.1001.exr','render/fx.1006.exr','render/fx.1010.exr']);
+  assert.equal(frames.filter(file=>managedImportFile(file,{sequence:'all',abc:false})).length,6);
+  const abc = plan.files.find(file=>file.path==='abc/fx.abc')!;
+  assert.equal(managedImportFile(abc,{sequence:'sample',abc:false}),false);
+  assert.equal(managedImportFile(abc,{sequence:'sample',abc:true}),true);
+  assert.equal(managedImportFile(plan.files.find(file=>file.path==='abc/model.fbx')!,{sequence:'sample',abc:false}),undefined);
+});
+
 test('按项目组织混合素材，选择预览并区分 UDIM 与帧序列',async () => {
   const {source,root} = await fixture();
   const plan = await scanSources([source],root);
   assert.equal(plan.preview,'shot_efx_ck_v001.mov');
   assert.deepEqual(plan.sequences.find(sequence=>sequence.path==='render/fx.%04d.exr'),
     {path:'render/fx.%04d.exr',first:1001,last:1003,count:2,missing:1});
-  assert.equal(plan.files.find(file=>file.path==='render/fx.1001.exr')?.archiveZip,'render.zip');
-  assert.equal(plan.files.find(file=>file.path==='abc/fx.abc')?.archiveZip,'abc.zip');
+  assert.equal(plan.files.find(file=>file.path==='render/fx.1001.exr')?.archiveZip,undefined);
+  assert.equal(plan.files.find(file=>file.path==='abc/fx.abc')?.archiveZip,undefined);
   assert.equal(plan.files.find(file=>file.path==='tex/map.1001.exr')?.archiveZip,undefined);
   for (const file of plan.files.filter(file=>/^tex\/(?:mixed|few|tiles)\//u.test(file.path))) {
     assert.equal(file.kind,'texture');
     assert.equal(file.archiveZip,undefined,file.path);
   }
-  const textureZip = 'tex/Dan/DPCD.zip';
-  assert.equal(plan.files.filter(file=>file.archiveZip===textureZip).length,5);
+  assert.ok(plan.files.every(file=>!file.archiveZip));
   assert.deepEqual(plan.sequences.find(sequence=>sequence.path==='tex/Dan/DPCD/DiPinCD.%04d.png'),
     {path:'tex/Dan/DPCD/DiPinCD.%04d.png',first:1,last:5,count:5,missing:0});
   assert.equal(plan.rows.find(row=>row.label==='tex/Dan/DPCD/')?.reason,'序列贴图');
   const textureOnly = await scanSources([path.join(source,'tex','Dan','DPCD')],root);
-  assert.ok(textureOnly.files.every(file=>file.kind==='texture'&&file.archiveZip===textureZip));
+  assert.ok(textureOnly.files.every(file=>file.kind==='texture'&&!file.archiveZip));
   const trail = plan.rows.filter(row=>row.label.startsWith('houdini/render/trail/'));
   assert.equal(trail.length,1);
   assert.equal(trail[0].label,'houdini/render/trail/');
@@ -320,11 +334,10 @@ test('PostgreSQL 导入、同名隔离、标签、范围预览、打包与数据
   const token = 'test-token';
   let stored:Settings|undefined;
   const progress:ArchiveProgress[] = [];
-  const packProgress:PackProgress[] = [];
   const logPath = path.join(base,'operations.jsonl');
   const catalogToken = 'catalog-test';
   const service = server = createServer({token,logPath,catalogToken,loadSettings:async()=>stored,saveSettings:async s=>{stored=s;},
-    progress:event=>{if ('type' in event) packProgress.push(event); else progress.push(event);}});
+    progress:event=>progress.push(event)});
   await service.initialize();
   const request = (method:'GET'|'POST'|'PUT'|'DELETE',url:string,payload?:object,headers?:object) =>
     service.app.inject({method,url,payload,headers:{authorization:`Bearer ${token}`,...headers}});
@@ -376,17 +389,7 @@ test('PostgreSQL 导入、同名隔离、标签、范围预览、打包与数据
     assert.ok(updates[0].currentFile?.path);
     const last = updates.at(-1)!;
     assert.equal(last.stage,'register');
-    assert.equal(updates.some(update=>update.stage==='pack'),ids.length===0);
-    if (!ids.length) {
-      const compression = updates.flatMap(update=>update.compression ? [update.compression] : []);
-      const totalBytes = plan.files.filter(file=>file.archiveZip && paths.includes(file.path))
-        .reduce((sum,file)=>sum+file.bytes,0);
-      assert.equal(compression[0].bytesRead,0);
-      assert.equal(compression[0].complete,false);
-      assert.equal(compression.at(-1)?.totalBytes,totalBytes);
-      assert.equal(compression.at(-1)?.bytesRead,totalBytes);
-      assert.equal(compression.at(-1)?.complete,true);
-    }
+    assert.ok(updates.every(update=>['copy','register'].includes(update.stage)));
     assert.equal(last.completed,paths.length);
     assert.equal(last.bytesCopied,last.totalBytes);
     if (!ids.length) publishedVersion = result.json().version;
@@ -415,44 +418,24 @@ test('PostgreSQL 导入、同名隔离、标签、范围预览、打包与数据
   const directory = await request('GET',`/templates/${ids[0]}/directory`);
   assert.equal(directory.statusCode,200,directory.body);
   assert.equal(directory.json().directory,await realpath(project));
-  const renderZip = path.join(project,'render.zip');
-  await assert.rejects(readFile(path.join(project,'render/trail/trail.0000.exr')),{code:'ENOENT'});
-  const renderPaths = execFileSync('tar',['-tf',renderZip],{encoding:'utf8'}).trim().split(/\r?\n/u);
-  assert.deepEqual(renderPaths.sort(),[
-    'render/fx.1001.exr','render/fx.1003.exr',
-    'render/trail/extras.0010.exr','render/trail/extras.0020.exr',
-    'render/trail/trail.0000.exr','render/trail/trail.0100.exr',
-  ]);
+  assert.equal(await readFile(path.join(project,'render/trail/trail.0000.exr'),'utf8'),'fixture houdini/render/trail/trail.0000.exr');
   assert.equal(await readFile(path.join(project,'geo/sim.bgeo.sc'),'utf8'),'fixture houdini/geo/sim.bgeo.sc');
   await assert.rejects(readFile(path.join(project,'geo/sim.0001.bgeo.sc')),{code:'ENOENT'});
-  await assert.rejects(readFile(path.join(project,'add_file/sub/reference.abc')),{code:'ENOENT'});
+  assert.equal(await readFile(path.join(project,'add_file/sub/reference.abc'),'utf8'),'fixture add_file/sub/reference.abc');
   assert.equal(await readFile(path.join(project,'abc/model.fbx'),'utf8'),'fixture abc/model.fbx');
   assert.equal(await readFile(path.join(project,'hdr/sky.hdr'),'utf8'),'fixture hdr/sky.hdr');
   await assert.rejects(readFile(path.join(project,'houdini/render/trail/trail.0000.exr')), {code:'ENOENT'});
   const detail = (await request('GET',`/templates/${ids[0]}`)).json<TemplateDetail>();
   assert.equal(new Date(detail.publishedAt).toISOString(),detail.publishedAt);
-  const archive = detail.manifest.find(file=>file.path==='render.zip')!;
   assert.equal(detail.files,detail.manifest.length);
   assert.equal(detail.bytes,detail.manifest.reduce((total,file)=>total+file.bytes,0));
-  assert.equal(archive.sha256,createHash('sha256').update(await readFile(renderZip)).digest('hex'));
-  assert.equal(archive.entries?.length,renderPaths.length);
-  for (const entry of archive.entries!) {
-    const data = execFileSync('tar',['-xOf',renderZip,entry.path]);
-    assert.deepEqual(data,await readFile(path.join(source,entry.sourcePath??entry.path)));
+  assert.ok(detail.manifest.every(file=>!file.entries && !file.path.endsWith('.zip')));
+  for (const entry of detail.manifest) {
+    const data = await readFile(path.join(project,entry.path));
     assert.equal(entry.sha256,createHash('sha256').update(data).digest('hex'));
   }
-  const abcZip = path.join(project,'abc.zip');
-  assert.deepEqual(execFileSync('tar',['-tf',abcZip],{encoding:'utf8'}).trim().split(/\r?\n/u).sort(),
-    ['abc/fx.abc','add_file/sub/reference.abc']);
-  assert.equal(execFileSync('tar',['-xOf',abcZip,'add_file/sub/reference.abc'],{encoding:'utf8'}),
-    'fixture add_file/sub/reference.abc');
-  const textureZip = 'tex/Dan/DPCD.zip';
   const textureFrame = 'tex/Dan/DPCD/DiPinCD.0001.png';
-  const textureArchive = detail.manifest.find(entry=>entry.path===textureZip);
-  assert.equal(textureArchive?.entries?.length,5);
-  assert.deepEqual(execFileSync('tar',['-xOf',path.join(project,textureZip),textureFrame]),
-    await readFile(path.join(source,textureFrame)));
-  await assert.rejects(readFile(path.join(project,textureFrame)),{code:'ENOENT'});
+  assert.deepEqual(await readFile(path.join(project,textureFrame)),await readFile(path.join(source,textureFrame)));
   assert.equal(await readFile(path.join(project,'tex/mixed/albedo.dds'),'utf8'),'fixture tex/mixed/albedo.dds');
   assert.equal(await readFile(path.join(project,'tex/mixed/dust.0001.png'),'utf8'),'fixture tex/mixed/dust.0001.png');
   assert.equal(await readFile(path.join(project,'tex/few/label.0001.png'),'utf8'),'fixture tex/few/label.0001.png');
@@ -474,13 +457,13 @@ test('PostgreSQL 导入、同名隔离、标签、范围预览、打包与数据
   assert.equal(slim.rawPayload.subarray(0,2).toString(),'PK');
   assert.ok(slim.rawPayload.includes(Buffer.from('project/shot_efx_v01.hip')));
   assert.ok(!slim.rawPayload.includes(Buffer.from('project/render.zip')));
-  assert.ok(!slim.rawPayload.includes(Buffer.from('project/abc.zip')));
+  assert.ok(!slim.rawPayload.includes(Buffer.from('project/abc/fx.abc')));
   const full = await request('GET',`/templates/${ids[0]}/package?mode=full`);
   assert.equal(full.statusCode,200);
-  assert.ok(full.rawPayload.includes(Buffer.from('project/render.zip')));
-  assert.ok(!full.rawPayload.includes(Buffer.from('project/render/fx.1001.exr')));
-  assert.ok(full.rawPayload.includes(Buffer.from('project/abc.zip')));
-  assert.ok(full.rawPayload.includes(Buffer.from('project/'+textureZip)));
+  assert.ok(!full.rawPayload.includes(Buffer.from('project/render.zip')));
+  assert.ok(full.rawPayload.includes(Buffer.from('project/render/fx.1001.exr')));
+  assert.ok(full.rawPayload.includes(Buffer.from('project/abc/fx.abc')));
+  assert.ok(full.rawPayload.includes(Buffer.from('project/'+textureFrame)));
   const corruptedFile = path.join(project,'shot_efx_v01.hip');
   const originalExportFile = await readFile(corruptedFile);
   const address = await server.app.listen({host:'127.0.0.1',port:0});
@@ -493,42 +476,11 @@ test('PostgreSQL 导入、同名隔离、标签、范围预览、打包与数据
       await response.arrayBuffer();
     },TypeError);
   } finally { await writeFile(corruptedFile,originalExportFile); }
-  const legacy = (await request('GET',`/templates/${ids[1]}`)).json<TemplateDetail>();
-  const legacyProject = path.join(root,'templates',legacy.id,legacy.version,'project');
-  const toolsRoute = '/tools/compress-storage';
-  const candidates = (await request('GET',toolsRoute)).json();
-  assert.deepEqual(candidates.map((item:{id:string})=>item.id),[ids[1]]);
-  assert.deepEqual(candidates[0].archives.map((item:{name:string})=>item.name),['render.zip','abc.zip',textureZip]);
-  assert.equal(await readFile(path.join(legacyProject,textureFrame),'utf8'),`fixture ${textureFrame}`);
-  const oldCache = path.join(legacyProject,'abc/external/external.abc');
-  await writeFile(oldCache,'wrong source!');
-  const invalidLegacy = (await request('POST',toolsRoute,{ids:[legacy.id]})).json();
-  assert.equal(invalidLegacy.packed,0);
-  assert.match(invalidLegacy.failed[0].message,/素材校验失败/);
-  assert.equal(packProgress.at(-1)?.failed,1);
-  assert.equal((await request('GET',`/templates/${legacy.id}`)).json().version,legacy.version);
-  await writeFile(oldCache,'separate cache');
-  packProgress.length = 0;
-  const packed = (await request('POST',toolsRoute,{ids:[legacy.id]})).json();
-  assert.deepEqual(packed,{packed:1,skipped:0,failed:[]});
-  const packedUpdates = packProgress.flatMap(event=>event.current?.compression ? [event.current.compression] : []);
-  assert.equal(packedUpdates[0].archive,'render.zip');
-  assert.equal(packedUpdates[0].bytesRead,0);
-  assert.equal(packedUpdates[0].complete,false);
-  assert.equal(packedUpdates.at(-1)?.archive,textureZip);
-  assert.equal(packedUpdates.at(-1)?.bytesRead,packedUpdates[0].totalBytes);
-  assert.equal(packedUpdates.at(-1)?.complete,true);
-  const registration = packProgress.find(event=>event.current?.stage==='register')?.current;
-  assert.equal(registration?.title,legacy.title);
-  assert.equal(registration?.bytesRead,legacy.bytes);
-  assert.equal(packProgress.at(-1)?.packed,1);
-  const legacyUpdated = (await request('GET',`/templates/${legacy.id}`)).json<TemplateDetail>();
-  assert.notEqual(legacyUpdated.version,legacy.version);
-  assert.deepEqual(legacyUpdated.tags,legacy.tags);
-  assert.deepEqual(legacyUpdated.sequences,legacy.sequences);
-  assert.equal(await readFile(oldCache,'utf8'),'separate cache');
-  assert.deepEqual((await request('GET',toolsRoute)).json(),[]);
-  for (const name of ['render.zip','abc.zip',textureZip]) assert.ok(legacyUpdated.manifest.some(entry=>entry.path===name));
+  for (const method of ['GET','POST'] as const) {
+    const removed = await request(method,'/tools/compress-storage');
+    assert.equal(removed.statusCode,410);
+    assert.equal(removed.json().message,'压缩功能已移除');
+  }
   await writeFile(path.join(source,'houdini/geo/fx.abc'),'相同归档路径');
   const conflictingPlan = (await request('POST','/scan',{paths:[source]})).json();
   const conflict = await request('POST','/publish',{
@@ -717,7 +669,7 @@ test('PostgreSQL 导入、同名隔离、标签、范围预览、打包与数据
   const planAfterMigration = (await server.app.inject({method:'POST',url:'/scan',headers:auth,payload:{paths:[source]}})).json<Plan>();
   const publishedAfterMigration = await server.app.inject({method:'POST',url:'/publish',headers:auth,
     payload:{...publishInput,id:planAfterMigration.id,title:'迁移后入库',archives:['tex/Dan/DPCD.zip'],
-      paths:planAfterMigration.files.filter(file=>file.keep && file.archiveZip!=='abc.zip' &&
+      paths:planAfterMigration.files.filter(file=>file.keep && !file.path.endsWith('.abc') &&
         !(file.kind==='image'&&file.archivePath.startsWith('render/'))).map(file=>file.path)}});
   assert.equal(publishedAfterMigration.statusCode,200,publishedAfterMigration.body);
   const {id:publishedId,version:publishedVersionAfterMigration} = publishedAfterMigration.json<Template>();
@@ -725,7 +677,7 @@ test('PostgreSQL 导入、同名隔离、标签、范围预览、打包与数据
   assert.ok(!(await readdir(path.join(root,'templates'))).includes(publishedId));
   const excludedProject = path.join(destination,'templates',publishedId,publishedVersionAfterMigration,'project');
   const packedDetail = (await server.app.inject({url:`/templates/${publishedId}`,headers:auth})).json<TemplateDetail>();
-  assert.ok(packedDetail.manifest.some(file=>file.path==='tex/Dan/DPCD.zip'));
+  assert.ok(packedDetail.manifest.some(file=>file.path==='tex/Dan/DPCD/DiPinCD.0001.png'));
   assert.ok(packedDetail.manifest.some(file=>file.path==='abc/model.fbx'));
   for (const name of ['render.zip','abc.zip','render/still.exr','render/fx.1001.exr','abc/fx.abc']) {
     assert.ok(!packedDetail.manifest.some(file=>file.path===name));

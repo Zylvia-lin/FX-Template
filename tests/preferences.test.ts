@@ -3,7 +3,7 @@ import { mkdtemp, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { createCatalogFilterStore } from '../src/desktop/preferences';
+import { createCatalogFilterStore } from '../src/frontend/desktop/preferences';
 
 test('重新打开时恢复匹配模式和已选标签，连续修改以最后一次为准', async () => {
   const root = await mkdtemp(path.join(tmpdir(),'vfx-filter-'));

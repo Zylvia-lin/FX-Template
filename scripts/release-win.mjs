@@ -1,5 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
+import { rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -21,10 +23,24 @@ function run(executable,args) {
 }
 
 run(process.execPath,[path.join(root,'scripts','build.mjs')]);
-run(process.execPath,[path.join(root,'node_modules','electron-builder','cli.js'),'--win','--x64','--dir','--publish','never']);
+const electronDist = path.join(root,'node_modules','electron','dist');
+const localRuntime = existsSync(path.join(electronDist,'electron.exe')) && process.arch==='x64'
+  ? ['--config.electronDist='+electronDist] : [];
+run(process.execPath,[path.join(root,'node_modules','electron-builder','cli.js'),'--win','--x64','--dir','--publish','never',...localRuntime]);
 run(compiler,[
   `/DReleaseVersion=${manifest.version}`,
   `/DReleaseAuthor=${manifest.author.name}`,
   `/DReleaseCopyright=${manifest.build.copyright}`,
   path.join(root,'installer','setup.iss'),
 ]);
+const output = path.join(root,'release');
+const installer = path.join(output,`VFX-Template-Library-${manifest.version}-Setup.exe`);
+const digest = createHash('sha256');
+let bytes = 0;
+for await (const chunk of createReadStream(installer)) {
+  digest.update(chunk);
+  bytes+=chunk.length;
+}
+const metadata = path.join(output,'desktop-update.json');
+await writeFile(metadata+'.tmp',JSON.stringify({version:manifest.version,bytes,sha256:digest.digest('hex')},null,2)+'\n');
+await rename(metadata+'.tmp',metadata);
