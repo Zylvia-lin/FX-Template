@@ -312,7 +312,7 @@ export function createWebServer(options:{
   app.delete<{Params:TemplateParams}>('/api/templates/:id',{preHandler:admin},(request,reply)=>send(request,reply,templateRoute(request.params.id)));
   app.post<{Params:TemplateParams}>('/api/templates/:id/restore',{preHandler:admin},(request,reply)=>
     send(request,reply,templateRoute(request.params.id)+'/restore'));
-  for (const field of ['tags','description'] as const) {
+  for (const field of ['title','tags','description'] as const) {
     app.put<{Params:TemplateParams}>(`/api/templates/:id/${field}`,{preHandler:admin},(request,reply)=>
       send(request,reply,templateRoute(request.params.id)+'/'+field,request.body));
   }

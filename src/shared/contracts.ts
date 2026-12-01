@@ -172,6 +172,7 @@ export interface FrontendApi {
   discardPlan(id:string):Promise<void>;
   list(input: {search: string; tags: string[]; mode: 'all' | 'any'; trashed?: boolean; page?: number}): Promise<{items: Template[]; tags: string[]; hasNext: boolean}>;
   detail(id: string): Promise<TemplateDetail>;
+  updateTitle(id: string, title: string): Promise<void>;
   updateTags(id: string, tags: string[]): Promise<void>;
   updateDescription(id: string, description: string): Promise<void>;
   trash(id: string): Promise<void>;

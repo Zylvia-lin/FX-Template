@@ -190,6 +190,12 @@ export function createServer(options: {
     if (!info.isDirectory()) throw new Error('归档路径不是有效目录');
     return {directory};
   });
+  app.put<{Params:{id:string};Body:{title:string}}>('/templates/:id/title',{
+    schema:{params:idParams,body:allRequired({title:shortString})},
+  },async request => {
+    await active().updateTitle(request.params.id,request.body.title);
+    return {ok:true};
+  });
   app.put<{Params:{id:string};Body:{tags:string[]}}>('/templates/:id/tags',{schema:{params:idParams,body:allRequired({tags})}},async request => {
     await active().updateTags(request.params.id,request.body.tags);
     return {ok:true};

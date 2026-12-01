@@ -339,6 +339,12 @@ function Workspace({user,logout}:{user:UserAccount;logout:()=>void}) {
             zoom={cardZoom} onZoom={changeCardZoom} open={id=>void open(id)}/>}
         </section>
         {selected&&<Detail key={selected.id} item={selected} working={Boolean(busy)} close={()=>setSelected(undefined)}
+          setTitle={!admin?undefined:title=>saveMetadata('名称',async()=>{
+            await api.updateTitle(selected.id,title);
+            setSelected(current=>current?.id===selected.id ? {...current,title} : current);
+            setItems(list=>list.map(item=>item.id===selected.id ? {...item,title} : item));
+            setRevision(value=>value+1);
+          })}
           setTags={!admin?undefined:tags=>saveMetadata('标签',async()=>{
             await api.updateTags(selected.id,tags);
             setRevision(value=>value+1);
@@ -349,8 +355,8 @@ function Workspace({user,logout}:{user:UserAccount;logout:()=>void}) {
             await api.updateDescription(selected.id,description);
             setSelected(current=>current?.id===selected.id ? {...current,description} : current);
           })}
-          exportPackage={mode=>void action('正在保存模板包',async()=>{
-            const file=await api.export(selected.id,mode,selected.title);
+          exportPackage={()=>void action('正在保存模板包',async()=>{
+            const file=await api.export(selected.id,'full',selected.title);
             if(file)setNotice(`模板包已保存 · ${file}`);
           })}
           moveToTrash={!admin?undefined:()=>void action('正在移入回收站',async()=>{
@@ -646,21 +652,45 @@ function ImportView({plan,localFiles,working,close,addFolders,addFiles,publish}:
   </form>;
 }
 
-function Detail({item,working,close,setTags,setDescription,exportPackage,moveToTrash,openDirectory}:{
-  item:TemplateDetail;working:boolean;close:()=>void;setTags?:(tags:string[])=>Promise<boolean>;
-  setDescription?:(description:string)=>Promise<boolean>;
-  exportPackage:(mode:'slim'|'full')=>void;moveToTrash?:()=>void;openDirectory?:()=>void;
+function Detail({item,working,close,setTitle,setTags,setDescription,exportPackage,moveToTrash}:{
+  item:TemplateDetail;working:boolean;close:()=>void;setTitle?:(title:string)=>Promise<boolean>;
+  setTags?:(tags:string[])=>Promise<boolean>;setDescription?:(description:string)=>Promise<boolean>;
+  exportPackage:()=>void;moveToTrash?:()=>void;
 }) {
   const descriptionId = useId();
   const directoryId = useId();
   const directory = useRef<HTMLDialogElement>(null);
+  const cancellingTitle = useRef(false);
+  const [titleDraft,setTitleDraft] = useState(item.title);
   const [tagDraft,setTagDraft] = useState('');
   const [descriptionDraft,setDescriptionDraft] = useState(item.description);
+  const [savingTitle,setSavingTitle] = useState(false);
   const [savingTags,setSavingTags] = useState(false);
   const [savingDescription,setSavingDescription] = useState(false);
   const [mediaError,setMediaError] = useState(false);
   const [confirmTrash,setConfirmTrash] = useState(false);
   const archives = item.manifest.filter(file=>file.entries?.length).map(file=>file.path);
+
+  async function updateTitle() {
+    if (cancellingTitle.current) {
+      cancellingTitle.current = false;
+      return;
+    }
+    if (!setTitle || savingTitle) return;
+    const trimmed = titleDraft.trim();
+    if (!trimmed) {
+      setTitleDraft(item.title);
+      return;
+    }
+    if (trimmed===item.title) {
+      if (titleDraft!==item.title) setTitleDraft(item.title);
+      return;
+    }
+    setSavingTitle(true);
+    const saved = await setTitle(trimmed);
+    setTitleDraft(saved ? trimmed : item.title);
+    setSavingTitle(false);
+  }
 
   async function updateTags(tags:string[],submitted?:boolean) {
     if (!setTags) return;
@@ -682,7 +712,22 @@ function Detail({item,working,close,setTags,setDescription,exportPackage,moveToT
   }
 
   return <aside className="detail">
-    <div className="detail-head"><h2>{item.title}</h2><button onClick={close} aria-label="关闭模板详情">×</button></div>
+    <div className="detail-head">
+      {setTitle?<input className="detail-title" aria-label="模板名称" maxLength={100} value={titleDraft}
+        readOnly={working||savingTitle} onChange={event=>setTitleDraft(event.target.value)}
+        onBlur={()=>void updateTitle()} onKeyDown={event=>{
+          if (event.nativeEvent.isComposing||event.keyCode===229) return;
+          if (event.key==='Enter') {
+            event.preventDefault();
+            event.currentTarget.blur();
+          } else if (event.key==='Escape') {
+            cancellingTitle.current = true;
+            setTitleDraft(item.title);
+            event.currentTarget.blur();
+          }
+        }}/>:<h2>{item.title}</h2>}
+      <button onClick={close} aria-label="关闭模板详情">×</button>
+    </div>
     <TemplateVideo src={previewUrl(item.id)} controls onError={()=>setMediaError(true)}/>
     {mediaError&&<p className="warning">当前{web?'浏览器':'桌面播放器'}无法预览此 MOV，可通过模板包打开原文件。</p>}
     {!setTags?<div className="detail-fields">
@@ -702,18 +747,17 @@ function Detail({item,working,close,setTags,setDescription,exportPackage,moveToT
       </label>
     </div>}
     <div className="toolbar detail-actions">
-      <button disabled={working} onClick={openDirectory??(()=>directory.current?.showModal())}>打开模板目录</button>
-      <button disabled={working} onClick={()=>exportPackage('slim')}>导出精简包</button>
-      <button className="primary" disabled={working} onClick={()=>exportPackage('full')}>导出完整模板</button>
+      <button disabled={working} onClick={()=>directory.current?.showModal()}>查看文件信息</button>
+      <button className="primary" disabled={working} onClick={exportPackage}>导出模板</button>
     </div>
-    {web&&<dialog className="template-directory" aria-labelledby={directoryId} ref={directory}>
-      <div className="detail-head"><h2 id={directoryId}>模板目录</h2>
-        <form method="dialog"><button aria-label="关闭模板目录">×</button></form></div>
+    <dialog className="template-directory" aria-labelledby={directoryId} ref={directory}>
+      <div className="detail-head"><h2 id={directoryId}>文件信息</h2>
+        <form method="dialog"><button aria-label="关闭文件信息">×</button></form></div>
       <p className="muted">project/</p>
       <ul>{item.manifest.map(file=><li key={file.path}>{file.entries?.length
         ? <details><summary>{file.path}</summary><ul>{file.entries.map(entry=><li key={entry.path}>{entry.path}</li>)}</ul></details>
         : file.path}</li>)}</ul>
-    </dialog>}
+    </dialog>
     {archives.length>0&&<p className="muted">使用素材前，请将 {archives.join('、')} 解压到工程目录。</p>}
     <dl className="detail-meta">
       <div><dt>发布时间</dt><dd><time dateTime={item.publishedAt}>{publicationTime.format(new Date(item.publishedAt))}</time></dd></div>

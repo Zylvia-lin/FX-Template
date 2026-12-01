@@ -24,7 +24,7 @@ app.setPath('userData',userData);
 if (process.platform==='win32') app.setAppUserModelId('com.zylvia.vfx-template-library');
 
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const requestRoutes = /^(?:\/(?:session(?:\/password)?|status|library|users(?:\/[a-z0-9_.-]+)?|uploads(?:\/[a-f0-9-]+)?|publish|backup|progress\/[a-f0-9-]+|templates\/[a-f0-9-]+(?:\/(?:tags|description|restore))?))(?:\?[^#]*)?$/;
+const requestRoutes = /^(?:\/(?:session(?:\/password)?|status|library|users(?:\/[a-z0-9_.-]+)?|uploads(?:\/[a-f0-9-]+)?|publish|backup|progress\/[a-f0-9-]+|templates\/[a-f0-9-]+(?:\/(?:title|tags|description|restore))?))(?:\?[^#]*)?$/;
 
 function serverAddress(value:string) {
   const url = new URL(value.trim());

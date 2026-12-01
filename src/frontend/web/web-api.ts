@@ -117,6 +117,7 @@ export const api:FrontendApi = {
   async saveCatalogFilters(next) { if (desktop) await desktop.saveCatalogFilters(next); else filters = next; },
   list:input=>request('/library','POST',input),
   detail:id=>request(template(id)),
+  updateTitle:(id,title)=>request(template(id)+'/title','PUT',{title}),
   updateTags:(id,tags)=>request(template(id)+'/tags','PUT',{tags}),
   updateDescription:(id,description)=>request(template(id)+'/description','PUT',{description}),
   trash:id=>request(template(id),'DELETE'),

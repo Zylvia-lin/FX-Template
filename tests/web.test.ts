@@ -41,6 +41,7 @@ test('普通用户只能读取已发布模板，只有管理员能修改模板�
     assert.deepEqual(request.body,{search:'烟雾',tags:[],mode:'any',page:0});
     return {items:[],tags:[],hasNext:false};
   });
+  backend.put('/templates/:id/title',async()=>({ok:true}));
   backend.put('/templates/:id/description',async()=>({ok:true}));
   backend.post('/backup',async()=>({ok:true}));
   const origin = await backend.listen({host:'127.0.0.1',port:0});
@@ -54,7 +55,7 @@ test('普通用户只能读取已发布模板，只有管理员能修改模板�
   assert.equal((await web.inject({url:'/api/templates/invalid',headers:cookie(viewerToken)})).statusCode,400);
 
   for (const [method,url] of [
-    ['PUT',template+'/tags'],['PUT',template+'/description'],['POST','/api/publish'],['POST','/api/uploads'],
+    ['PUT',template+'/title'],['PUT',template+'/tags'],['PUT',template+'/description'],['POST','/api/publish'],['POST','/api/uploads'],
     ['DELETE',template],['POST',template+'/restore'],['POST','/api/backup'],['GET','/api/tools/compress-storage'],
     ['GET','/api/users'],['POST','/api/users'],['PUT','/api/users'],['DELETE','/api/users/viewer'],
   ] as const) {
@@ -72,6 +73,7 @@ test('普通用户只能读取已发布模板，只有管理员能修改模板�
     assert.equal(disabled.json().message,'压缩功能已移除');
   }
   assert.equal((await web.inject({url:'/api/settings',headers:cookie(adminToken)})).statusCode,404);
+  assert.equal((await web.inject({method:'PUT',url:template+'/title',headers:cookie(adminToken),payload:{title:'新名称'}})).statusCode,200);
   assert.equal((await web.inject({method:'PUT',url:template+'/description',headers:cookie(adminToken),payload:{description:'更新'}})).statusCode,200);
   assert.equal((await web.inject({method:'PUT',url:template+'/description',
     headers:{...cookie(adminToken),origin:'https://external.test'},payload:{description:'跨站'}})).statusCode,403);

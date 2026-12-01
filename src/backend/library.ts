@@ -574,6 +574,14 @@ export class Library {
     } finally { client.release(); }
   }
 
+  async updateTitle(id: string, title: string) {
+    const trimmed = title.trim();
+    if (!trimmed) throw new Error('请输入模板名称');
+    const result = await this.pool.query(
+      'UPDATE vfx_templates SET title=$2 WHERE id=$1 AND deleted_at IS NULL',[id,trimmed]);
+    if (!result.rowCount) throw new Error('未找到模板');
+  }
+
   async updateDescription(id: string, description: string) {
     const result = await this.pool.query(
       'UPDATE vfx_templates SET description=$2 WHERE id=$1 AND deleted_at IS NULL',[id,description]);
