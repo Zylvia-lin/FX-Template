@@ -173,7 +173,7 @@ export function createServer(options: {
   app.get<{Querystring:{query?:string;offset?:number;limit?:number}}>(catalogRoute,{schema:{querystring:{
     type:'object',additionalProperties:false,
     properties:{query:{type:'string',maxLength:100},offset:{type:'integer',minimum:0,maximum:2147483647},
-      limit:{type:'integer',minimum:1,maximum:25}},
+      limit:{type:'integer',minimum:1,maximum:100}},
   }}},async (request,reply) => {
     const {query='',offset=0,limit=10} = request.query;
     void reply.header('cache-control','no-store');

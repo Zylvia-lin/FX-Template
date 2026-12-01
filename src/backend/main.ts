@@ -15,6 +15,7 @@ import { createWebServer } from './web';
 interface ServerConfig {
   libraryRoot: string;
   desktopUpdateDirectory?:string;
+  catalogToken?:string;
   listen?: {host?:string;port?:number;tls?:{key:string;cert:string}};
   database: {host:string;port:number;name:string;user:string;passwordFile?:string};
   backup?: {directory:string;time:string;retention:number};
@@ -92,7 +93,8 @@ async function main() {
   await mkdir(logs,{recursive:true});
   const logPath = path.join(logs,`application-${new Date().toISOString().slice(0,10)}.jsonl`);
   const token = randomUUID()+randomUUID();
-  const catalogToken = randomUUID()+randomUUID();
+  const catalogToken = typeof config.catalogToken==='string' && config.catalogToken.trim()
+    ? config.catalogToken.trim() : randomUUID()+randomUUID();
   const progress = new Map<string,ArchiveProgress>();
   const service = createServer({
     logPath, token, catalogToken, uploadRoot, initializeMissing:true,
@@ -145,14 +147,14 @@ async function main() {
     const tls = listen?.tls;
     const https = tls ? {key:await readFile(path.resolve(configDirectory,tls.key)),
       cert:await readFile(path.resolve(configDirectory,tls.cert))} : undefined;
-    web = createWebServer({origin,token,uiDirectory,accounts,uploadRoot,https,updates,configured:service.configured,rememberPlan:service.rememberPlan,
+    web = createWebServer({origin,token,catalogToken,uiDirectory,accounts,uploadRoot,https,updates,configured:service.configured,rememberPlan:service.rememberPlan,
       progress:id=>progress.get(id)});
     await web.listen({host,port});
     const bound = web.server.address() as AddressInfo;
     const protocol = https ? 'https' : 'http';
     const boundHost = bound.family==='IPv6' ? '['+bound.address+']' : bound.address;
     const address = `${protocol}://${boundHost}:${bound.port}`;
-    await writeFile(path.join(configDirectory,'fx-agent-catalog.json'),JSON.stringify({port:Number(new URL(origin).port),token:catalogToken})+'\n');
+    await writeFile(path.join(configDirectory,'fx-agent-catalog.json'),JSON.stringify({url:address,port:Number(new URL(origin).port),token:catalogToken},null,2)+'\n');
     service.app.log.info({address,configPath,host,port,desktopUpdateDirectory:updates},'backend.started');
     console.log(`特效模板库服务已启动\n配置文件：${configPath}\n实际监听：${address}\n客户端更新目录：${updates}`);
     let closing = false;

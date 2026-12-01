@@ -140,6 +140,41 @@ test('Web 端返回元数据与归档路径，并流式转发预览与下载',as
   }
 });
 
+test('Web 端对外转发 fx-agent 只读查询与预览下载接口，支持独立 catalogToken 和登录会话',async t=>{
+  const backend = Fastify();
+  backend.get('/integrations/fx-agent/status',async()=>({source:'vfx-template-library',ready:true}));
+  backend.get<{Querystring:{query?:string;offset?:string;limit?:string}}>('/integrations/fx-agent/templates',async request=>({
+    source:'vfx-template-library',
+    items:[{id,title:request.query.query??'',tags:[],files:1,bytes:3,publishedAt:'2026-12-01T00:00:00Z'}],
+    nextOffset:null,
+    echo:{offset:request.query.offset,limit:request.query.limit},
+  }));
+  backend.get('/templates/:id/preview',async (_request,reply)=>reply.type('video/quicktime').send(Buffer.from('movdata')));
+  const origin = await backend.listen({host:'127.0.0.1',port:0});
+  const catalogToken = 'a'.repeat(72);
+  const web = createWebServer({origin,token:'local-service',catalogToken,uiDirectory:'',configured:()=>true,accounts});
+  t.after(async()=>{await web.close();await backend.close();});
+
+  assert.equal((await web.inject('/api/integrations/fx-agent/status')).statusCode,401);
+  assert.equal((await web.inject('/api/integrations/fx-agent/templates')).statusCode,401);
+  assert.equal((await web.inject(`/api/integrations/fx-agent/templates/${id}/preview`)).statusCode,401);
+
+  const auth = {authorization:`Bearer ${catalogToken}`};
+  assert.equal((await web.inject({url:'/api/users',headers:auth})).statusCode,401);
+  assert.deepEqual((await web.inject({url:'/api/integrations/fx-agent/status',headers:auth})).json(),{source:'vfx-template-library',ready:true});
+  const search = await web.inject({url:'/api/integrations/fx-agent/templates?query=%E7%83%9F%E9%9B%BE&offset=2&limit=5',headers:auth});
+  assert.equal(search.statusCode,200,search.body);
+  assert.equal(search.json().items[0].title,'烟雾');
+  assert.deepEqual(search.json().echo,{offset:'2',limit:'5'});
+  const mov = await web.inject({url:`/api/integrations/fx-agent/templates/${id}/preview`,headers:auth});
+  assert.equal(mov.statusCode,200);
+  assert.equal(mov.body,'movdata');
+  assert.equal((await web.inject({url:'/api/integrations/fx-agent/templates/invalid/preview',headers:auth})).statusCode,400);
+
+  const bySession = await web.inject({url:'/api/integrations/fx-agent/templates?limit=3',headers:cookie(viewerToken)});
+  assert.equal(bySession.statusCode,200,bySession.body);
+});
+
 test('预检本地解析，确认后只上传所选文件，分片中断后可继续',async t=>{
   const temp=await mkdtemp(path.join(tmpdir(),'vfx-upload-test-'));
   const backend=Fastify();

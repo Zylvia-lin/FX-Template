@@ -37,6 +37,7 @@ function serverAddress(value:string) {
 
 async function start() {
   const configFile = path.join(userData,'server-address.json');
+  const catalogFile = path.join(userData,'fx-agent-catalog.json');
   const filters = createCatalogFilterStore(path.join(userData,'catalog-filters.json'));
   const saved = await readFile(configFile,'utf8').then(text=>JSON.parse(text).address).catch(()=>undefined);
   let address = serverAddress(process.env.VFX_SERVER_URL ?? saved ?? 'http://127.0.0.1:8787');
@@ -44,6 +45,10 @@ async function start() {
   let addressRevision = 0;
   let tray:Tray|undefined;
   let quitting = false;
+  const syncCatalog = () => {
+    if (sessionCookie) void writeJson(catalogFile,{url:address,cookie:sessionCookie}).catch(()=>undefined);
+    else void rm(catalogFile,{force:true}).catch(()=>undefined);
+  };
   const window = new BrowserWindow({
     title:'特效模板库',width:1340,height:860,minWidth:880,minHeight:640,backgroundColor:'#15181a',
     webPreferences:{preload:path.join(directory,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true},
@@ -66,8 +71,8 @@ async function start() {
     }
     if (route==='/session'||route==='/session/password') {
       const token = response.headers.get('set-cookie')?.match(/^vfx_session=([a-f0-9]{64});/);
-      if (token) sessionCookie = token[0].slice(0,-1);
-      if (response.ok && (method==='DELETE'||route==='/session/password')) sessionCookie = undefined;
+      if (token) { sessionCookie = token[0].slice(0,-1); syncCatalog(); }
+      if (response.ok && (method==='DELETE'||route==='/session/password')) { sessionCookie = undefined; syncCatalog(); }
     }
     return response;
   }
@@ -85,6 +90,7 @@ async function start() {
     address = next;
     addressRevision++;
     sessionCookie = undefined;
+    syncCatalog();
   });
   handle('request',async (route:string,method:string,body?:unknown)=>{
     if (!requestRoutes.test(route)||!['GET','POST','PUT','DELETE'].includes(method)) throw new Error('无效请求');

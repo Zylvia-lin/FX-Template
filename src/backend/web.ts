@@ -15,7 +15,7 @@ const templateId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const templateRoute = (id:string) => '/templates/'+encodeURIComponent(id);
 
 export function createWebServer(options:{
-  origin:string; token:string; uiDirectory:string; configured:()=>boolean;
+  origin:string; token:string; catalogToken?:string; uiDirectory:string; configured:()=>boolean;
   accounts:Pick<Accounts,'login'|'logout'|'session'|'list'|'write'|'remove'|'changePassword'>;
   uploadRoot?:string;
   updates?:string;
@@ -99,6 +99,12 @@ export function createWebServer(options:{
       }
     }
     if (route==='/api/session') return;
+    const isCatalogRead = (request.method==='GET'||request.method==='HEAD') && (
+      route==='/api/integrations/fx-agent/status' ||
+      route==='/api/integrations/fx-agent/templates' ||
+      route==='/api/integrations/fx-agent/templates/:id/preview'
+    );
+    if (isCatalogRead && options.catalogToken && request.headers.authorization===`Bearer ${options.catalogToken}`) return;
     const user = await accounts.session(readToken(request));
     if (!user) return reply.code(401).send({message:'请登录后访问'});
     if (user.mustChangePassword && (route!=='/api/session/password' || !localSetup(request))) {
@@ -107,7 +113,9 @@ export function createWebServer(options:{
     identities.set(request,user);
   });
   app.addHook('preValidation',async (request,reply)=>{
-    if (request.routeOptions.url?.startsWith('/api/templates/') && !templateId.test((request.params as TemplateParams).id)) {
+    const url = request.routeOptions.url;
+    if ((url?.startsWith('/api/templates/') || url==='/api/integrations/fx-agent/templates/:id/preview') &&
+      !templateId.test((request.params as TemplateParams).id)) {
       return reply.code(400).send({message:'模板编号无效'});
     }
   });
@@ -180,6 +188,18 @@ export function createWebServer(options:{
     return reply.type(file.endsWith('.js')?'text/javascript':'text/css').send(content);
   });
   app.get('/api/status',async ()=>({configured:options.configured()}));
+  app.get('/api/integrations/fx-agent/status',async (request,reply)=>
+    send(request,reply,'/integrations/fx-agent/status'));
+  app.get<{Querystring:{query?:string;offset?:string;limit?:string}}>('/api/integrations/fx-agent/templates',async (request,reply)=>{
+    const params = new URLSearchParams();
+    if (request.query.query!==undefined) params.set('query',request.query.query);
+    if (request.query.offset!==undefined) params.set('offset',request.query.offset);
+    if (request.query.limit!==undefined) params.set('limit',request.query.limit);
+    const qs = params.toString();
+    return send(request,reply,'/integrations/fx-agent/templates'+(qs?'?'+qs:''));
+  });
+  app.get<{Params:TemplateParams}>('/api/integrations/fx-agent/templates/:id/preview',{exposeHeadRoute:false},async (request,reply)=>
+    send(request,reply,templateRoute(request.params.id)+'/preview'));
   app.get('/api/desktop-update',async ()=>{
     const available = await update();
     await available?.file.close();
