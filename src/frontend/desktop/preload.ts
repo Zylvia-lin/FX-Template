@@ -14,6 +14,9 @@ const bridge:DesktopBridge = {
   discardDraft: id => ipcRenderer.invoke('discard-draft',id),
   publishDraft: input => ipcRenderer.invoke('publish-draft',input),
   export: (id,mode,title) => ipcRenderer.invoke('export',id,mode,title),
+  houdiniVersions: () => ipcRenderer.invoke('houdini-versions'),
+  openTemplateHoudini: (id,version,relativePath,executable) => ipcRenderer.invoke('open-template-houdini',id,version,relativePath,executable),
+  openTemplateDirectory: (id,version) => ipcRenderer.invoke('open-template-directory',id,version),
   pathsForDrop: files => files.map(file=>webUtils.getPathForFile(file)).filter(Boolean),
 };
 

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, shell, Tray } from 'electron';
 import { createReadStream, createWriteStream, mkdirSync } from 'node:fs';
 import { lstat, readFile, rename, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -10,8 +10,10 @@ import { fileURLToPath } from 'node:url';
 import { createCatalogFilterStore, writeJson } from './preferences';
 import { localSelection, uploadFile } from './upload';
 import { checkDesktopUpdate } from './update';
+import { detectHoudiniInstallations, openTemplateInHoudini, verifyTemplateShareDirectory } from './houdini';
 import { uploadManifest, type UploadFile, type UploadStatus } from '../../shared/upload';
 import { planLocalFiles } from '../../shared/import-plan';
+import { DEFAULT_LIBRARY_SHARE_ROOT } from '../../shared/template-open';
 import type { Plan, PublishInput, Template } from '../../shared/contracts';
 
 protocol.registerSchemesAsPrivileged([{scheme:'vfx-media',privileges:{standard:true,secure:true,stream:true}}]);
@@ -195,6 +197,21 @@ async function start() {
       await rm(temporary,{force:true}).catch(()=>undefined);
       throw error;
     }
+  });
+  const shareRoot = process.env.VFX_LIBRARY_SHARE_ROOT || DEFAULT_LIBRARY_SHARE_ROOT;
+  handle('houdini-versions',()=>detectHoudiniInstallations());
+  handle('open-template-houdini',async(id:string,version:string,relativePath:string,executable:string)=>{
+    if (typeof id!=='string'||typeof version!=='string'||typeof relativePath!=='string'||typeof executable!=='string') {
+      throw new Error('无效的打开模板请求');
+    }
+    return openTemplateInHoudini({id,version,relativePath,executable,shareRoot});
+  });
+  handle('open-template-directory',async(id:string,version:string)=>{
+    if (typeof id!=='string'||typeof version!=='string') throw new Error('无效的打开目录请求');
+    const projectDir = await verifyTemplateShareDirectory({id,version,shareRoot});
+    const openError = await shell.openPath(projectDir);
+    if (openError) throw new Error('无法打开资源管理器目录：'+openError);
+    return projectDir;
   });
 
   protocol.handle('vfx-media',async request=>{

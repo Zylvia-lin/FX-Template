@@ -142,6 +142,12 @@ export interface UserInput extends Omit<UserAccount,'mustChangePassword'> {
   password?: string;
 }
 
+export interface HoudiniInstallation {
+  version: string;
+  label: string;
+  executable: string;
+}
+
 export interface DesktopBridge {
   request(route:string,method:string,body?:unknown):Promise<unknown>;
   address():Promise<string>;
@@ -155,6 +161,9 @@ export interface DesktopBridge {
   discardDraft(id:string):Promise<void>;
   publishDraft(input:PublishInput):Promise<Template>;
   export(id:string,mode:'slim'|'full',title:string):Promise<string|undefined>;
+  houdiniVersions():Promise<HoudiniInstallation[]>;
+  openTemplateHoudini(id:string,version:string,relativePath:string,executable:string):Promise<string>;
+  openTemplateDirectory(id:string,version:string):Promise<string>;
   pathsForDrop(files:File[]):string[];
 }
 

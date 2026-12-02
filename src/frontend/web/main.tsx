@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { managedImportFile } from '../../shared/contracts';
-import type { ArchiveProgress, CatalogFilters, ImportSelection, Plan, PublishInput, Template, TemplateDetail, UserAccount } from '../../shared/contracts';
+import type { ArchiveProgress, CatalogFilters, HoudiniInstallation, ImportSelection, Plan, PublishInput, Template, TemplateDetail, UserAccount } from '../../shared/contracts';
+import { templateHoudiniFiles, templateShareDirectory, templateShareFilePath } from '../../shared/template-open';
 import { api, desktop, web, sessionExpired, type TransferProgress } from './web-api';
 import { AccountMenu, DesktopUpdateButton, DownloadClient, FirstPassword, SignIn, UsersView } from './workspace';
 import './style.css';
@@ -359,6 +360,7 @@ function Workspace({user,logout}:{user:UserAccount;logout:()=>void}) {
             const file=await api.export(selected.id,'full',selected.title);
             if(file)setNotice(`模板包已保存 · ${file}`);
           })}
+          report={setNotice}
           moveToTrash={!admin?undefined:()=>void action('正在移入回收站',async()=>{
             await pendingMetadata.current;
             await api.trash(selected.id);
@@ -652,10 +654,10 @@ function ImportView({plan,localFiles,working,close,addFolders,addFiles,publish}:
   </form>;
 }
 
-function Detail({item,working,close,setTitle,setTags,setDescription,exportPackage,moveToTrash}:{
+function Detail({item,working,close,setTitle,setTags,setDescription,exportPackage,report,moveToTrash}:{
   item:TemplateDetail;working:boolean;close:()=>void;setTitle?:(title:string)=>Promise<boolean>;
   setTags?:(tags:string[])=>Promise<boolean>;setDescription?:(description:string)=>Promise<boolean>;
-  exportPackage:()=>void;moveToTrash?:()=>void;
+  exportPackage:()=>void;report:(message:string)=>void;moveToTrash?:()=>void;
 }) {
   const descriptionId = useId();
   const directoryId = useId();
@@ -669,6 +671,7 @@ function Detail({item,working,close,setTitle,setTags,setDescription,exportPackag
   const [savingDescription,setSavingDescription] = useState(false);
   const [mediaError,setMediaError] = useState(false);
   const [confirmTrash,setConfirmTrash] = useState(false);
+  const [openDialog,setOpenDialog] = useState(false);
   const archives = item.manifest.filter(file=>file.entries?.length).map(file=>file.path);
 
   async function updateTitle() {
@@ -748,8 +751,10 @@ function Detail({item,working,close,setTitle,setTags,setDescription,exportPackag
     </div>}
     <div className="toolbar detail-actions">
       <button disabled={working} onClick={()=>directory.current?.showModal()}>查看文件信息</button>
+      <button disabled={working} onClick={()=>setOpenDialog(true)}>{desktop?'打开模板':'共享目录'}</button>
       <button className="primary" disabled={working} onClick={exportPackage}>导出模板</button>
     </div>
+    {openDialog&&<OpenTemplateDialog item={item} close={()=>setOpenDialog(false)} report={report}/>}
     <dialog className="template-directory" aria-labelledby={directoryId} ref={directory}>
       <div className="detail-head"><h2 id={directoryId}>文件信息</h2>
         <form method="dialog"><button aria-label="关闭文件信息">×</button></form></div>
@@ -772,6 +777,167 @@ function Detail({item,working,close,setTitle,setTags,setDescription,exportPackag
       </div>
     </section>:<button className="danger trash-action" disabled={working} onClick={()=>setConfirmTrash(true)}>移入回收站</button>)}
   </aside>;
+}
+
+async function copyText(value:string) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch { /* fallback below */ }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = value;
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand('copy');
+  textarea.remove();
+  return copied;
+}
+
+function OpenTemplateDialog({item,close,report}:{
+  item:TemplateDetail;close:()=>void;report:(message:string)=>void;
+}) {
+  const titleId = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const houdiniFiles = templateHoudiniFiles(item.manifest);
+  const shareDir = templateShareDirectory(item.id,item.version);
+  const [selectedFile,setSelectedFile] = useState(houdiniFiles[0]??'');
+  const [versions,setVersions] = useState<HoudiniInstallation[]>([]);
+  const [selectedExe,setSelectedExe] = useState('');
+  const [loading,setLoading] = useState(Boolean(desktop));
+  const [opening,setOpening] = useState(false);
+  const [error,setError] = useState('');
+  const [copied,setCopied] = useState(false);
+
+  const loadVersions = useCallback(async()=>{
+    if (!desktop) return;
+    setLoading(true);
+    setError('');
+    try {
+      const list = await desktop.houdiniVersions();
+      setVersions(list);
+      setSelectedExe(current=>list.some(v=>v.executable===current) ? current : (list[0]?.executable??''));
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setLoading(false);
+    }
+  },[]);
+
+  useEffect(()=>{
+    dialog.current?.showModal();
+    void loadVersions();
+  },[loadVersions]);
+
+  const activeFilePath = selectedFile ? templateShareFilePath(item.id,item.version,selectedFile) : '';
+  const selectedVersion = versions.find(v=>v.executable===selectedExe);
+
+  const copyPath = async (value:string) => {
+    setError('');
+    const ok = await copyText(value);
+    if (ok) {
+      setCopied(true);
+      setTimeout(()=>setCopied(false),2500);
+    } else {
+      setError('无法自动复制，请手动选择路径复制');
+    }
+  };
+
+  const openDirectory = async () => {
+    if (!desktop || opening) return;
+    setOpening(true);
+    setError('');
+    try {
+      const opened = await desktop.openTemplateDirectory(item.id,item.version);
+      dialog.current?.close();
+      close();
+      report(`已打开共享目录 · ${opened}`);
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  const openInHoudini = async (event:React.FormEvent) => {
+    event.preventDefault();
+    if (!desktop || opening || !selectedFile || !selectedExe) return;
+    setOpening(true);
+    setError('');
+    try {
+      const opened = await desktop.openTemplateHoudini(item.id,item.version,selectedFile,selectedExe);
+      dialog.current?.close();
+      close();
+      report(`已使用 ${selectedVersion?.label??'Houdini'} 打开工程 · ${opened}`);
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  return <dialog ref={dialog} className="password-dialog open-template-dialog" aria-labelledby={titleId} onCancel={event=>{
+    event.preventDefault();
+    if (!opening) {
+      dialog.current?.close();
+      close();
+    }
+  }}>
+    <form onSubmit={event=>void openInHoudini(event)}>
+      <div className="dialog-heading">
+        <h2 id={titleId}>{desktop?'打开模板':'共享目录'}</h2>
+        <button type="button" className="icon-button" aria-label="关闭窗口" disabled={opening} onClick={()=>{dialog.current?.close();close();}}>×</button>
+      </div>
+      <label>只读共享目录
+        <div className="field-row">
+          <input readOnly value={shareDir} onFocus={event=>event.currentTarget.select()}/>
+          <button type="button" disabled={opening} onClick={()=>void copyPath(shareDir)}>{copied?'已复制':'复制'}</button>
+        </div>
+      </label>
+      {desktop ? <>
+        {houdiniFiles.length>0 ? <>
+          {houdiniFiles.length>1 ? <label>Houdini 工程文件
+            <select value={selectedFile} disabled={opening} onChange={event=>setSelectedFile(event.target.value)}>
+              {houdiniFiles.map(file=><option key={file} value={file}>{file}</option>)}
+            </select>
+          </label> : <label>Houdini 工程文件
+            <input readOnly value={activeFilePath} onFocus={event=>event.currentTarget.select()}/>
+          </label>}
+          <label>Houdini 版本
+            <div className="field-row">
+              <select value={selectedExe} disabled={loading||opening||versions.length===0}
+                onChange={event=>setSelectedExe(event.target.value)}>
+                {loading && <option value="">正在识别本机 Houdini 版本…</option>}
+                {!loading && versions.length===0 && <option value="">未检测到已安装的 Houdini</option>}
+                {versions.map(version=><option key={version.executable} value={version.executable}>{version.label}</option>)}
+              </select>
+              <button type="button" disabled={loading||opening} onClick={()=>void loadVersions()}>刷新</button>
+            </div>
+          </label>
+          {!loading && versions.length===0 && <p className="warning" role="status">未在本机检测到已安装的 Houdini，请确认已安装后点击刷新，或直接打开共享目录。</p>}
+        </> : <p className="muted">该模板不包含 Houdini 工程文件（.hip / .hiplc / .hipnc），可直接打开共享目录查看素材。</p>}
+      </> : <>
+        {activeFilePath && <label>Houdini 工程路径
+          <div className="field-row">
+            <input readOnly value={activeFilePath} onFocus={event=>event.currentTarget.select()}/>
+            <button type="button" onClick={()=>void copyPath(activeFilePath)}>复制</button>
+          </div>
+        </label>}
+        <p className="muted">受浏览器安全限制，网页端无法直接启动 Windows 资源管理器或本地 Houdini；可复制共享路径后在资源管理器地址栏粘贴打开，或使用桌面客户端直接打开。</p>
+      </>}
+      {error&&<p role="alert" className="warning">{error}</p>}
+      <div className="dialog-actions">
+        <button type="button" disabled={opening} onClick={()=>{dialog.current?.close();close();}}>取消</button>
+        {desktop && <button type="button" disabled={opening} onClick={()=>void openDirectory()}>打开目录</button>}
+        {desktop && houdiniFiles.length>0 && <button className="primary" type="submit" disabled={opening||loading||!selectedExe}>
+          {opening?'正在启动 Houdini…':'打开工程'}
+        </button>}
+      </div>
+    </form>
+  </dialog>;
 }
 
 createRoot(document.getElementById('root')!).render(<App/>);
