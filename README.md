@@ -1,30 +1,28 @@
 # 特效模板库
 
-在 Windows 上归档 Houdini / Nuke 工程、查询模板、预览 MOV 并导出模板包。桌面客户端和 Web 端连接同一个后端服务，共用 PostgreSQL 和素材库。
+在 Windows 上归档 Houdini / Nuke 工程、查询模板、预览 MOV 并导出模板包。桌面客户端和 Web 端连接同一个后端服务，共用 PostgreSQL 和素材库，并支持与 [OmniDCC](https://github.com/Zylvia-lin/OmniDCC.git) 只读联动。
 
 本项目基于 [GNU General Public License v3.0](LICENSE) 开源协议发布。
 
-## 下载 2.0.8
+## 下载
 
-前往 [GitHub Release](https://github.com/Zylvia-lin/FX-Template/releases/tag/v2.0.8) 下载 Windows x64 发行文件：
+前往 [GitHub Releases](https://github.com/Zylvia-lin/FX-Template/releases/latest) 下载最新的 Windows x64 发行文件：
 
 | 文件 | 用途 |
 |---|---|
-| `VFX-Template-Library-2.0.8-Setup.exe` | 桌面客户端安装程序 |
-| `VFX-Template-Server-2.0.8-win-x64.zip` | 后端程序、Web 页面、服务安装脚本及已配好的 `updates` 目录；解压后部署 |
-| `desktop-update.json` | 与本次客户端安装包配套的更新清单，无需手写 |
+| `VFX-Template-Library-<version>-Setup.exe` | 桌面客户端安装程序 |
+| `VFX-Template-Server-<version>-win-x64.zip` | 后端程序、Web 页面、服务安装脚本及已配好的 `updates` 目录；解压后部署 |
+| `desktop-update.json` | 与客户端安装包配套的更新清单，无需手写 |
 | `SHA256SUMS.txt` | 发行文件的 SHA-256 校验值 |
-
-本版移除素材压缩功能，录入均保存原文件；修复更新目录或安装包不可用时误报“暂无可用更新”的问题。详见 [2.0.8 验证记录](docs/2.0.8交付验收.md)。
 
 ## 项目目录
 
 | 目录 | 内容 |
 |---|---|
 | `src/backend` | Fastify API、用户权限、素材扫描与归档、PostgreSQL、备份和 Windows 服务进程 |
-| `src/frontend/desktop` | Electron 桌面入口、后端连接和本机文件对话框 |
+| `src/frontend/desktop` | Electron 桌面入口、后端连接、本机 Houdini 探测与文件对话框 |
 | `src/frontend/web` | Web 页面及桌面端复用的 React 界面 |
-| `src/shared` | 两端共用的 API 类型和录入选择规则 |
+| `src/shared` | 两端共用的 API 类型、录入选择与工程打开规则 |
 
 ## 发布
 
@@ -43,7 +41,7 @@ npm.cmd run release:win
 1. 在服务主机准备正式素材库目录。在后端 EXE 同级将 `server.example.json` 复制为 `server.json`。配置中使用服务主机可访问的绝对路径，JSON 中反斜杠写为 `\\`。
 2. 安装或准备 PostgreSQL。可提前创建专用数据库并将其授权给应用账号。缺少数据库时，有建库权限的应用账号可在素材库目录为空的情况下自动初始化。升级已有项目时填写原库名和原素材库目录。
 3. 对需要密码的数据库，使用 Windows PowerShell 运行 `Set-VfxDatabasePassword.ps1`。脚本交互读取密码，以 Windows DPAPI 按当前机器加密，`passwordFile` 可相对于配置文件填写。只授予管理员和实际服务账号读取此文件的权限。
-4. 从管理员 PowerShell 注册并启动 Windows 服务。默认运行账号是 `NT AUTHORITY\LocalService`。为该账号授予配置文件的读取权限，以及素材库、备份目录和服务端程序目录下 `logs` 的读写权限。可提前创建 `logs` 并单独授权。服务还会在配置目录生成 FX Agent 连接文件。素材库使用 NAS 时，可通过安装脚本的 `-Credential` 指定已获共享目录权限的 Windows 服务账号，并配置 UNC 路径。
+4. 从管理员 PowerShell 注册并启动 Windows 服务。默认运行账号是 `NT AUTHORITY\LocalService`。为该账号授予配置文件的读取权限，以及素材库、备份目录和服务端程序目录下 `logs` 的读写权限。可提前创建 `logs` 并单独授权。服务还会在配置目录生成供 [OmniDCC](https://github.com/Zylvia-lin/OmniDCC.git) 使用的连接文件 `fx-agent-catalog.json`。素材库使用 NAS 时，可通过安装脚本的 `-Credential` 指定已获共享目录权限的 Windows 服务账号，并配置 UNC 路径。
 5. 在服务主机访问 `http://127.0.0.1:8787`，使用 `admin / admin` 首次登录。系统要求改为至少 6 个字符的新密码并重新登录。初始密码只能在服务主机通过回环地址使用。尚无应用用户的数据库会创建默认账号。
 
 ```powershell
@@ -76,7 +74,7 @@ Start-Service VfxTemplateLibrary
 
 ### 发布桌面更新
 
-发布包中的 `updates` 已包含本次安装包和版本清单，可直接使用。默认目录结构如下：
+发布包中的 `updates` 已包含配套安装包和版本清单，可直接使用。默认目录结构如下：
 
 ```text
 VfxTemplateServer/
@@ -88,7 +86,7 @@ VfxTemplateServer/
 ├─ logs/                       # 运行日志，升级保留
 ├─ web/
 └─ updates/
-   ├─ VFX-Template-Library-2.0.8-Setup.exe
+   ├─ VFX-Template-Library-<version>-Setup.exe
    └─ desktop-update.json
 ```
 
@@ -96,9 +94,9 @@ VfxTemplateServer/
 
 自行构建时，`npm.cmd run release:win` 从 `package.json` 自动生成版本号、安装包大小和 SHA-256，输出到 `release/`。将安装包先复制到更新目录，再替换同次构建的 `desktop-update.json`，保留原文件名。不要手工修改清单的版本、大小或校验值。替换更新文件无需重启；修改更新目录配置需要重启。
 
-客户端在登录页或侧栏点击「检查更新」，连接当前配置的服务地址，按版本号比较是否有新版。用户确认后下载安装包，核对大小和 SHA-256，再启动安装程序并退出客户端。2.0.1 及更早版本使用局域网 HTTP 时，请先手动安装当前客户端。
+客户端在登录页或侧栏点击「检查更新」，连接当前配置的服务地址并比对版本号。用户确认后下载安装包，核对大小和 SHA-256，再启动安装程序并退出客户端。
 
-可直接在浏览器访问 `http://服务端IP:8787/api/desktop-update` 排查更新：正常返回 `release.version`、`release.bytes`、`release.sha256`；2.0.8 服务端遇到清单缺失、格式错误、安装包缺失或大小不符会返回明确错误。支持带 BOM 的 UTF-8 JSON。旧服务端返回 `release: null` 时表示未找到可用发行文件，不能据此认定当前客户端已是最新。
+可直接在浏览器访问 `http://服务端IP:8787/api/desktop-update` 排查更新：正常返回 `release.version`、`release.bytes`、`release.sha256`；遇到清单缺失、格式错误、安装包缺失或大小不符时会返回明确错误，支持带 BOM 的 UTF-8 JSON。
 
 `GET /api/desktop-update` 和 `GET /api/desktop-update/{version}` 无需登录，用于检查版本和下载安装包。网页端也通过这两个接口提供「下载客户端」。
 
@@ -115,14 +113,22 @@ Start-Service VfxTemplateLibrary
 
 ## 使用
 
-- **管理员**可新增、发布模板，编辑标签和描述，管理回收站，并在「用户管理」中创建、修改或删除用户，以及调整角色、停用账号和重置密码。不能删除当前登录账号；最后一个启用的管理员无法删除、停用或降为普通用户。
+- **管理员**可新增、发布模板，在详情页编辑标题、标签和描述，管理回收站，并在「用户管理」中创建、修改或删除用户，以及调整角色、停用账号和重置密码。不能删除当前登录账号；最后一个启用的管理员无法删除、停用或降为普通用户。
 - **工具箱**提供数据库备份。所有素材按原文件保存，不提供压缩功能；下载使用 ZIP 容器打包，文件不压缩。
 - **账号**点击右上角头像可修改密码或退出登录。密码至少 6 位，修改自己的密码时验证当前密码，成功后重新登录。
 - **普通用户**可搜索、查看、预览和下载已发布模板。模板和用户业务 API 都需要登录，客户端更新接口允许匿名访问。
-- **录入**时管理员可拖入或选择任意本机项目文件、目录。预检和 MOV 预览在客户端本地完成。点击「发布模板」后，仅上传选中的工程、预览和素材，再归档到 `libraryRoot`。渲染序列默认「首中尾帧」，每组保留实际首帧、实际尾帧和最接近时间中点的内部帧，距离相同时取较早的一帧。选择「完整」可录入所有实际帧。ABC 缓存默认关闭，勾选后录入 `.abc` 文件。新录入的渲染序列、ABC 和贴图均按原文件归档，历史 ZIP 仍可读取。升级后使用新版桌面客户端录入。
+- **录入**时管理员可拖入或选择任意本机项目文件、目录。预检和 MOV 预览在客户端本地完成。点击「发布模板」后，仅上传选中的工程、预览和素材，再归档到 `libraryRoot`。渲染序列默认「首中尾帧」，每组保留实际首帧、实际尾帧和最接近时间中点的内部帧，距离相同时取较早的一帧。选择「完整」可录入所有实际帧。ABC 缓存默认关闭，勾选后录入 `.abc` 文件。新录入的渲染序列、ABC 和贴图均按原文件归档，历史 ZIP 仍可读取。
+- **打开工程**在桌面客户端中可直接打开共享模板目录，或自动识别本机已安装的 Houdini 版本直接打开只读共享模板工程。
 - **网页端**提供浏览、预览和客户端下载。录入统一通过桌面客户端完成。
 - **预览**列表只预载可见卡片的视频元数据，鼠标悬停时播放，移出时暂停。详情及录入预检使用播放控件。
 - **导出**可下载精简包或完整包。完整包包含本次实际收录的依赖。归档路径调整后，工程内的原路径引用可能需要在 Houdini 或 Nuke 中重连。
+
+## OmniDCC 集成
+
+本项目支持与 [OmniDCC](https://github.com/Zylvia-lin/OmniDCC.git)（原 FX Agent）只读联动，提供模板查询与 MOV 预览接口：
+
+- **桌面端自动联动**：桌面客户端登录后会自动将连接信息同步到本地 `fx-agent-catalog.json`，供本机 OmniDCC 读取。
+- **服务主机直连**：在服务主机上可将环境变量 `VFX_USER_DATA` 指向后端配置所在目录，使其读取服务端生成的 `fx-agent-catalog.json`。
 
 ## 开发与验证
 
@@ -138,4 +144,4 @@ npm.cmd test
 
 PostgreSQL 集成测试通过 `VFX_TEST_PG_PORT` 开启，使用专用临时实例和有建库权限的 `vfx_test` 测试账号。每次运行创建并清理独立的随机命名测试库。
 
-FX Agent 只读查询在服务主机可用。将其 `VFX_USER_DATA` 指向后端配置所在目录，使其读取 `fx-agent-catalog.json`。素材归档与备份设计见 [特效模板库设计](docs/特效模板库设计.md)。
+素材归档与备份设计见 [特效模板库设计](docs/特效模板库设计.md)。
