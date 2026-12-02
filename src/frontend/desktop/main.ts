@@ -23,7 +23,7 @@ const userData = process.env.VFX_USER_DATA ? path.resolve(process.env.VFX_USER_D
   : path.join(app.getPath('appData'),'vfx-template-library');
 mkdirSync(userData,{recursive:true});
 app.setPath('userData',userData);
-if (process.platform==='win32') app.setAppUserModelId('com.zylvia.vfx-template-library');
+if (process.platform==='win32') app.setAppUserModelId('org.vfx-template-library.app');
 
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const requestRoutes = /^(?:\/(?:session(?:\/password)?|status|library|users(?:\/[a-z0-9_.-]+)?|uploads(?:\/[a-f0-9-]+)?|publish|backup|progress\/[a-f0-9-]+|templates\/[a-f0-9-]+(?:\/(?:title|tags|description|restore))?))(?:\?[^#]*)?$/;

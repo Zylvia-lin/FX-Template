@@ -2,16 +2,13 @@
 #define AppExeName "特效模板库.exe"
 
 [Setup]
-AppId=com.zylvia.vfx-template-library
+AppId=org.vfx-template-library.app
 AppName={#ProductName}
 AppVersion={#ReleaseVersion}
-AppPublisher={#ReleaseAuthor}
-AppCopyright={#ReleaseCopyright}
 VersionInfoVersion={#ReleaseVersion}
-VersionInfoCompany={#ReleaseAuthor}
-VersionInfoCopyright={#ReleaseCopyright}
 VersionInfoProductName={#ProductName}
 VersionInfoDescription={#ProductName} 安装程序
+LicenseFile=..\LICENSE
 DefaultDirName={localappdata}\Programs\VfxTemplateLibrary
 DefaultGroupName={#ProductName}
 PrivilegesRequired=lowest

@@ -3,7 +3,7 @@
   "productName": "特效模板库",
   "version": "2.0.12",
   "description": "Windows 本地特效工程与素材模板管理工具",
-  "author": {"name": "Zylvia"},
+  "license": "GPL-3.0-or-later",
   "private": true,
   "type": "module",
   "main": "dist/frontend/desktop/main.js",
@@ -39,8 +39,7 @@
     "vite": "^8.3.8"
   },
   "build": {
-    "appId": "com.zylvia.vfx-template-library",
-    "copyright": "Copyright © 2026 Zylvia. All rights reserved.",
+    "appId": "org.vfx-template-library.app",
     "directories": {"output": "release"},
     "files": ["dist/frontend/**", "!**/*.map"]
   }

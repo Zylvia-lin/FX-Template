@@ -2,7 +2,7 @@
 
 在 Windows 上归档 Houdini / Nuke 工程、查询模板、预览 MOV 并导出模板包。桌面客户端和 Web 端连接同一个后端服务，共用 PostgreSQL 和素材库。
 
-作者 Zylvia。Copyright © 2026 Zylvia. All rights reserved.
+本项目基于 [GNU General Public License v3.0](LICENSE) 开源协议发布。
 
 ## 下载 2.0.8
 

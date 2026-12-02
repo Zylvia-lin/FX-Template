@@ -29,8 +29,6 @@ const localRuntime = existsSync(path.join(electronDist,'electron.exe')) && proce
 run(process.execPath,[path.join(root,'node_modules','electron-builder','cli.js'),'--win','--x64','--dir','--publish','never',...localRuntime]);
 run(compiler,[
   `/DReleaseVersion=${manifest.version}`,
-  `/DReleaseAuthor=${manifest.author.name}`,
-  `/DReleaseCopyright=${manifest.build.copyright}`,
   path.join(root,'installer','setup.iss'),
 ]);
 const output = path.join(root,'release');
